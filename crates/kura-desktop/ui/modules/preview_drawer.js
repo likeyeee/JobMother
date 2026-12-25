@@ -1,11 +1,20 @@
 import { PLATFORM_MAP, esc } from "./constants.js";
 import { icon } from "./icons.js";
 
+const LOGIN_PILL_META = {
+  authenticated: { label: "已登录", tone: "ok" },
+  "signed-out": { label: "待登录", tone: "warn" },
+  verification: { label: "需验证", tone: "danger" },
+  unknown: { label: "未检测", tone: "muted" },
+};
+
 export function renderPreviewDrawer(store) {
   const card = store.previewAccountId ? store.accounts.get(store.previewAccountId) : null;
   if (!card) return "";
   const pm = PLATFORM_MAP[card.platform] || PLATFORM_MAP.boss;
+  const pill = LOGIN_PILL_META[card.loginState] || LOGIN_PILL_META.unknown;
   const isLoggedIn = card.loginState === "authenticated";
+  const checking = store.checkingLoginIds?.has(card.id);
   const tab = (card.browser?.tabs || []).find((t) => t.id === card.browser?.activeId) || card.browser?.tabs?.[0];
 
   return `
@@ -15,11 +24,14 @@ export function renderPreviewDrawer(store) {
           <div class="pv-ident" title="${esc(tab?.url || pm.jobsUrl)}">
             <img src="${pm.icon}" alt="" width="18" height="18">
             <strong data-mask>${esc(card.alias)}</strong>
-            <span class="ac-pill ${isLoggedIn ? "ok" : "warn"}">${isLoggedIn ? "已登录" : "待登录"}</span>
+            <span class="ac-pill ${pill.tone}" data-pv-login-pill>${pill.label}</span>
           </div>
           <div class="pv-actions">
-            <button type="button" class="btn sm ${isLoggedIn ? "" : "primary"}" data-pv-nav="login">${icon("qr", 13)} 扫码登录</button>
-            <button type="button" class="btn sm" data-pv-nav="jobs">${icon("search", 13)} 职位搜索</button>
+            <button type="button" class="btn sm" data-pv-check-login="${esc(card.id)}" ${checking ? "disabled" : ""} title="立即检测当前网页登录状态">
+              ${icon(checking ? "reload" : "shield", 13, checking ? "spin" : "")} ${checking ? "检测中…" : "检测状态"}
+            </button>
+            <button type="button" class="btn sm ${card.loginState === "signed-out" ? "primary" : ""}" data-pv-nav="login">${icon("qr", 13)} 扫码登录</button>
+            <button type="button" class="btn sm ${isLoggedIn ? "primary" : ""}" data-pv-nav="jobs">${icon("search", 13)} 职位搜索</button>
             <button type="button" class="icon-btn sm bordered" data-pv-nav="reload" title="刷新网页">${icon("reload", 13)}</button>
             <button type="button" class="btn sm" data-close-preview title="收起预览，后台任务继续运行">${icon("collapse", 13)} 收起至后台</button>
           </div>

@@ -7,8 +7,9 @@ use kura_storage::lock::task_lock;
 use kura_storage::Store;
 use kura_types::{
     BrowserDriver, BrowserTabInfo, CaptureEvent, Config, ConversationData, InboxEntry, Job,
-    KuraError, LlmConfig, LlmModelInfo, LlmProvider, MatchMode, MouseButton, PageHandle, Platform,
-    PlatformAdapter, Rect, ResumeProfile, SendResult, SendStatus, SpotlightMode, TaskEvent,
+    KuraError, LlmConfig, LlmModelInfo, LlmProvider, LoginProbeSource, LoginState, MatchMode,
+    MouseButton, PageHandle, Platform, PlatformAdapter, Rect, ResumeProfile, SendResult,
+    SendStatus, SpotlightMode, TaskEvent,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -490,5 +491,67 @@ fn open_from_plain_os_thread_with_migrated_legacy_account_never_panics() {
         assert!(matches!(ev.event, TaskEvent::ConfigSaved { .. }));
         mgr.shutdown().await;
     });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn login_state_persists_durable_transitions_across_restart_and_ignores_transient_unknown() {
+    let dir = std::env::temp_dir().join(format!("kura-login-persist-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let id = {
+        let mgr = AccountManager::open(&dir, None, None, None).unwrap();
+        let created = mgr
+            .account_create(json!({ "platform": "boss", "alias": "BOSS主号" }))
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["loginState"], "signed-out");
+
+        // Confirming login updates snapshot and persists to accounts.json.
+        let tr = mgr
+            .set_account_login_state(&id, LoginState::Authenticated, LoginProbeSource::PageProbe)
+            .unwrap();
+        assert_eq!(tr.next, LoginState::Authenticated);
+        assert!(tr.changed && tr.should_persist);
+        assert_eq!(mgr.accounts_list()["accounts"][0]["loginState"], "authenticated");
+
+        // Transient Unknown probe during SPA load MUST NOT downgrade Authenticated.
+        let tr_unk = mgr
+            .set_account_login_state(&id, LoginState::Unknown, LoginProbeSource::PageProbe)
+            .unwrap();
+        assert_eq!(tr_unk.next, LoginState::Authenticated);
+        assert!(!tr_unk.changed && !tr_unk.should_persist);
+
+        // Transient Verification updates live state in-memory without overwriting persisted Authenticated.
+        let tr_ver = mgr
+            .set_account_login_state(&id, LoginState::Verification, LoginProbeSource::PageProbe)
+            .unwrap();
+        assert_eq!(tr_ver.next, LoginState::Verification);
+        assert!(tr_ver.changed && !tr_ver.should_persist);
+        assert_eq!(mgr.accounts_list()["accounts"][0]["loginState"], "verification");
+
+        mgr.shutdown().await;
+        id
+    };
+
+    // Reopen AccountManager (simulating app restart): durable Authenticated survives!
+    {
+        let mgr2 = AccountManager::open(&dir, None, None, None).unwrap();
+        assert_eq!(mgr2.accounts_list()["accounts"][0]["loginState"], "authenticated");
+
+        // Explicit SignedOut on manual check persists across next restart.
+        let tr_out = mgr2
+            .set_account_login_state(&id, LoginState::SignedOut, LoginProbeSource::ManualCheck)
+            .unwrap();
+        assert!(tr_out.changed && tr_out.should_persist);
+        mgr2.shutdown().await;
+    }
+
+    {
+        let mgr3 = AccountManager::open(&dir, None, None, None).unwrap();
+        assert_eq!(mgr3.accounts_list()["accounts"][0]["loginState"], "signed-out");
+        mgr3.shutdown().await;
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

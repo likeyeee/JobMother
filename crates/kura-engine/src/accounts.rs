@@ -13,9 +13,10 @@ use kura_storage::{ensure_private_dir, set_private_file_permissions};
 use kura_types::error::clean_error_text;
 use kura_types::{
     collect_override_keys, deep_merge_json, dump_config, load_config, parse_config_value,
-    remove_json_paths, validate_account_id, AccountEvent, AccountMeta, AccountRegistry,
-    BatchAccountResult, BrowserDriver, Config, KuraError, LlmConfig, LlmModelInfo, LlmProvider,
-    Platform, PlatformAdapter, ResumeProfile,
+    reconcile_login_state, remove_json_paths, validate_account_id, AccountEvent, AccountMeta,
+    AccountRegistry, BatchAccountResult, BrowserDriver, Config, KuraError, LlmConfig,
+    LlmModelInfo, LlmProvider, LoginProbeSource, LoginState, LoginTransition, Platform,
+    PlatformAdapter, ResumeProfile,
 };
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
@@ -509,6 +510,7 @@ pub fn migrate_legacy_if_needed(root_dir: &Path) -> Result<bool, KuraError> {
             note: "自动从旧版单账号迁移".into(),
             platform: migrated_cfg.platform,
             created_at: now_rfc3339(),
+            login_state: LoginState::Unknown,
         }],
     };
     write_registry(&registry_path, &registry)?;
@@ -820,6 +822,7 @@ impl AccountManager {
             "alias": entry.meta.alias,
             "note": entry.meta.note,
             "platform": entry.meta.platform,
+            "loginState": entry.meta.login_state,
             "createdAt": entry.meta.created_at,
             "active": active,
             "scheduled": scheduled,
@@ -926,6 +929,7 @@ impl AccountManager {
             note,
             platform,
             created_at: now_rfc3339(),
+            login_state: LoginState::SignedOut,
         };
         let preset = self.global_preset();
         self.mount_account_entry(meta.clone(), &preset)?;
@@ -984,6 +988,38 @@ impl AccountManager {
             entry.meta = updated.clone();
         }
         Ok(updated)
+    }
+
+    /// Reconcile an observed login state for `account_id`, persisting durable transitions
+    /// (`Authenticated` / `SignedOut`) into `accounts.json` while keeping transient probes in-memory.
+    pub fn set_account_login_state(
+        &self,
+        account_id: &str,
+        observed: LoginState,
+        source: LoginProbeSource,
+    ) -> Result<LoginTransition, KuraError> {
+        let current = self
+            .accounts
+            .read()
+            .unwrap()
+            .get(account_id)
+            .map(|e| e.meta.login_state)
+            .ok_or_else(|| KuraError::Config(format!("账号不存在：{account_id}")))?;
+        let transition = reconcile_login_state(current, observed, source);
+        if !transition.changed {
+            return Ok(transition);
+        }
+        if let Some(entry) = self.accounts.write().unwrap().get_mut(account_id) {
+            entry.meta.login_state = transition.next;
+        }
+        if transition.should_persist {
+            let mut reg = self.registry.write().unwrap();
+            if let Some(meta) = reg.accounts.iter_mut().find(|a| a.id == account_id) {
+                meta.login_state = transition.next;
+                write_registry(&self.registry_path, &reg)?;
+            }
+        }
+        Ok(transition)
     }
 
     pub async fn account_remove(&self, account_id: &str) -> Result<Value, KuraError> {

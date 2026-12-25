@@ -24,18 +24,19 @@ function renderSegBar(pct, status) {
   return html;
 }
 
-function renderCardHtml(card, selected, previewOpen) {
+function renderCardHtml(card, selected, previewOpen, checking = false) {
   const pm = PLATFORM_MAP[card.platform] || PLATFORM_MAP.boss;
   const sm = CARD_STATUS_META[card.status] || CARD_STATUS_META.idle;
   const ovCount = card.overrideKeys?.length || 0;
   const isRunning = card.active && !card.paused;
   const lastTxt = cardLastText(card);
   const actions = [
-    ["acct-toggle", isRunning ? "pause" : "play", isRunning ? "暂停投递" : "开始/继续投递", isRunning ? "is-active" : ""],
-    ["acct-preview", "monitor", "打开实时视口预览", previewOpen ? "is-preview" : ""],
-    ["acct-config", "sliders", "独立投递配置", ""],
-    ["acct-logs", "terminal", "查看单号运行日志", ""],
-    ["acct-remove", "trash", "移除账号", "danger"],
+    ["acct-toggle", isRunning ? "pause" : "play", isRunning ? "暂停投递" : "开始/继续投递", isRunning ? "is-active" : "", false],
+    ["acct-preview", "monitor", "打开实时视口预览", previewOpen ? "is-preview" : "", false],
+    ["acct-check-login", checking ? "reload" : "shield", checking ? "正在检测登录状态…" : "检测账号登录状态", checking ? "is-active" : "", checking],
+    ["acct-config", "sliders", "独立投递配置", "", false],
+    ["acct-logs", "terminal", "查看单号运行日志", "", false],
+    ["acct-remove", "trash", "移除账号", "danger", false],
   ];
 
   return `
@@ -70,7 +71,7 @@ function renderCardHtml(card, selected, previewOpen) {
       <div class="ac-foot">
         <span class="ac-runtime num" title="运行时长">${icon("clock", 13)} <span data-slot="runtime">${formatElapsed(card.startedAt)}</span></span>
         <div class="ac-actions">
-          ${actions.map(([attr, ico, title, cls]) => `<button type="button" class="ac-icon-btn ${cls}" data-${attr}="${esc(card.id)}" title="${title}">${icon(ico, 14)}</button>`).join("")}
+          ${actions.map(([attr, ico, title, cls, spin]) => `<button type="button" class="ac-icon-btn ${cls}" data-${attr}="${esc(card.id)}" title="${title}" ${spin ? "disabled" : ""}>${icon(ico, 14, spin ? "spin" : "")}</button>`).join("")}
         </div>
       </div>
     </article>`;
@@ -146,6 +147,9 @@ export function renderAccountsPage(store) {
           <button type="button" class="btn sm ${store.privacyMasked ? "is-on" : ""}" data-toggle-privacy title="隐私遮罩">
             ${icon(store.privacyMasked ? "eyeOff" : "eye", 14)}<span>遮罩</span>
           </button>
+          <button type="button" class="btn sm" data-check-login-all ${store.checkingAllLogins || store.accounts.size === 0 ? "disabled" : ""} title="${selectedCount > 0 ? "检测已选账号的登录状态" : "检测全部账号的登录状态"}">
+            ${icon(store.checkingAllLogins ? "reload" : "shield", 14, store.checkingAllLogins ? "spin" : "")}<span>${store.checkingAllLogins ? "检测中…" : "检测状态"}</span>
+          </button>
           <button type="button" class="btn sm picker-btn ${store.pickerActive ? "is-picking" : ""}" data-window-picker title="拖拽吸取浏览器登录态" aria-label="拖拽吸取浏览器登录态">
             ${icon("handPointer", 15)}<span>吸取登录</span>
           </button>
@@ -168,7 +172,7 @@ export function renderAccountsPage(store) {
       </div>
 
       <div class="card-grid" data-card-grid>
-        ${list.map((card) => renderCardHtml(card, store.selectedIds.has(card.id), store.previewAccountId === card.id)).join("")}
+        ${list.map((card) => renderCardHtml(card, store.selectedIds.has(card.id), store.previewAccountId === card.id, store.checkingLoginIds?.has(card.id))).join("")}
         <button type="button" class="acct-card ghost-add" data-open-add-account data-holiday-input data-holiday-ledge="inset">
           <span class="ghost-plus">${icon("plus", 22)}</span>
           <strong>添加账号</strong>

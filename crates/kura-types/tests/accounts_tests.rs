@@ -1,7 +1,7 @@
 use kura_types::{
-    account_webview_prefix, collect_override_keys, deep_merge_json, remove_json_paths,
-    validate_account_id, AccountEvent, AccountId, AccountMeta, AccountRegistry,
-    BatchAccountResult, Platform, RunMode, TaskEvent,
+    account_webview_prefix, collect_override_keys, deep_merge_json, reconcile_login_state,
+    remove_json_paths, validate_account_id, AccountEvent, AccountId, AccountMeta, AccountRegistry,
+    BatchAccountResult, LoginProbeSource, LoginState, Platform, RunMode, TaskEvent,
 };
 use serde_json::json;
 
@@ -54,6 +54,7 @@ fn account_registry_defaults_and_validation() {
                 note: String::new(),
                 platform: Platform::Boss,
                 created_at: "2026-12-25T00:00:00Z".into(),
+                login_state: LoginState::SignedOut,
             },
             AccountMeta {
                 id: "boss-1".into(),
@@ -61,6 +62,7 @@ fn account_registry_defaults_and_validation() {
                 note: String::new(),
                 platform: Platform::Zhaopin,
                 created_at: "2026-12-25T00:00:00Z".into(),
+                login_state: LoginState::Authenticated,
             },
         ],
         ..Default::default()
@@ -171,4 +173,78 @@ fn deep_merge_collect_and_remove_json_paths() {
     remove_json_paths(&mut overrides, &["search.keywords".into()]);
     assert!(overrides.get("search").is_none());
     assert!(collect_override_keys(&overrides).is_empty());
+}
+
+#[test]
+fn login_state_machine_enforces_all_invariants_exhaustively() {
+    let sources = [
+        LoginProbeSource::PageProbe,
+        LoginProbeSource::ManualCheck,
+        LoginProbeSource::SessionHydrated,
+        LoginProbeSource::TaskAdapter,
+    ];
+
+    // Exhaustive property check across all 4 x 4 x 4 = 64 state transitions.
+    for current in LoginState::ALL {
+        for observed in LoginState::ALL {
+            for source in sources {
+                let tr = reconcile_login_state(current, observed, source);
+                assert_eq!(tr.changed, tr.next != current);
+
+                // Invariant 1: Only durable states (Authenticated / SignedOut) persist to disk.
+                if tr.should_persist {
+                    assert!(tr.changed);
+                    assert!(tr.next.is_durable(), "non-durable state must never persist: {tr:?}");
+                }
+
+                // Invariant 2: Unknown probe NEVER downgrades Authenticated or Verification.
+                if observed == LoginState::Unknown && current != LoginState::SignedOut {
+                    assert_eq!(tr.next, current);
+                    assert!(!tr.changed);
+                    assert!(!tr.should_persist);
+                }
+
+                // Invariant 3: Unknown probe only lifts SignedOut -> Unknown on SessionHydrated.
+                if observed == LoginState::Unknown && current == LoginState::SignedOut {
+                    if source == LoginProbeSource::SessionHydrated {
+                        assert_eq!(tr.next, LoginState::Unknown);
+                        assert!(tr.changed);
+                        assert!(!tr.should_persist);
+                    } else {
+                        assert_eq!(tr.next, LoginState::SignedOut);
+                        assert!(!tr.changed);
+                    }
+                }
+
+                // Invariant 4: Any definitive probe updates immediately.
+                if observed != LoginState::Unknown {
+                    assert_eq!(tr.next, observed);
+                }
+            }
+        }
+    }
+
+    // Invariant 5: Arbitrary/garbage probe strings map strictly to Unknown.
+    for garbage in ["", " ", "logged_in", "true", "null", "SIGNED_OUT", "admin"] {
+        assert_eq!(LoginState::from_probe_str(garbage), LoginState::Unknown);
+    }
+    assert_eq!(LoginState::from_probe_str("authenticated"), LoginState::Authenticated);
+    assert_eq!(LoginState::from_probe_str(" signed-out "), LoginState::SignedOut);
+    assert_eq!(LoginState::from_probe_str("VERIFICATION"), LoginState::Verification);
+
+    // Invariant 6: Option-A navigation — only SignedOut forces QR login page; Authenticated/Unknown open jobs.
+    assert_eq!(LoginState::SignedOut.initial_preview_action(), "login");
+    assert_eq!(LoginState::Authenticated.initial_preview_action(), "jobs");
+    assert_eq!(LoginState::Unknown.initial_preview_action(), "jobs");
+
+    // Invariant 7: Legacy accounts.json without login_state deserializes cleanly to Unknown (never SignedOut).
+    let legacy: AccountMeta = serde_json::from_value(json!({
+        "id": "default",
+        "alias": "默认账号",
+        "note": "",
+        "platform": "boss",
+        "created_at": "2026-12-25T00:00:00Z"
+    }))
+    .unwrap();
+    assert_eq!(legacy.login_state, LoginState::Unknown);
 }

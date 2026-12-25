@@ -402,7 +402,7 @@ pub enum TaskEvent {
         tab_id: String,
         url: String,
         title: String,
-        login_state: String,
+        login_state: crate::accounts::LoginState,
     },
     ConfigSaved {
         platform: Platform,

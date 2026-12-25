@@ -196,6 +196,13 @@ fn guard_zoom_floor_liepin_fit_and_url_allowlist() {
     assert!(!allowed_url("https://c.liepin.com/dashboard", Some("boss")));
     assert!(login_state_js("zhaopin", None).unwrap().contains("c-login__top__name"));
     assert!(login_state_js("yupao", None).unwrap().contains("jar.ROLE === '1'"));
+    for plat in ["boss", "zhaopin", "liepin", "job51", "job58", "yupao"] {
+        let js = login_state_js(plat, None).expect("all 6 platforms have login probe");
+        assert!(js.contains("'authenticated'") && js.contains("'signed-out'") && js.contains("'unknown'"));
+    }
+    let boss_js = login_state_js("boss", None).unwrap();
+    assert!(boss_js.contains(".nav-figure") && boss_js.contains("/web/geek/chat") && boss_js.contains("'verification'"));
+    assert!(login_state_js("invalid", None).is_none());
 }
 
 #[test]

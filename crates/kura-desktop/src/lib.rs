@@ -308,6 +308,14 @@ pub fn run() {
                 mgr
             };
 
+            let mgr_login = manager.clone();
+            browser_host.set_login_state_handler(move |acct_id, observed, source| {
+                mgr_login
+                    .set_account_login_state(acct_id, observed, source)
+                    .map(|tr| tr.next)
+                    .unwrap_or(observed)
+            });
+
             // Move legacy `./data/profiles/<platform>` before any WebView2 spawns.
             let reg = manager.registry();
             if reg.migrated_from_legacy {
@@ -316,7 +324,7 @@ pub fn run() {
                 }
             }
             for acct in &reg.accounts {
-                browser_host.register_account(&acct.id, acct.platform);
+                browser_host.register_account_with_login(&acct.id, acct.platform, acct.login_state);
             }
 
             let mgr_reaper = manager.clone();
@@ -402,6 +410,7 @@ pub fn run() {
             commands::account_start,
             commands::account_control,
             commands::batch_control,
+            commands::account_check_login,
             commands::account_save_config,
             commands::account_preview_viewport,
             commands::account_browser_open,

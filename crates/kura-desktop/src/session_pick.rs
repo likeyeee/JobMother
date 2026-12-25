@@ -272,8 +272,16 @@ async fn apply_session(
         )
         .await?;
 
-    // Silent login-state probe: read the job-seeker nickname from the hydrated page (max ~8 s).
+    // Silent login-state probe: read nickname & confirm live login state on the hydrated page.
     let nickname = probe_nickname(&state.browser, &account_id, platform).await;
+    let _ = state
+        .browser
+        .check_account_login_state(
+            &account_id,
+            platform,
+            kura_types::LoginProbeSource::SessionHydrated,
+        )
+        .await;
     if let Some(name) = &nickname {
         let mgr = state.manager.clone();
         let body = json!({ "accountId": account_id, "alias": name });

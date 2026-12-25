@@ -8,7 +8,7 @@ use crate::updater;
 use crate::webview_host::{is_valid_job_url, ViewportBounds, WebViewHost};
 use crate::window_picker::{read_clipboard_text, PickedWindowInfo, WindowPickerManager};
 use kura_engine::{AccountManager, KuraService};
-use kura_types::{platform_for_url, Platform};
+use kura_types::{platform_for_url, LoginProbeSource, LoginState, Platform};
 use serde_json::{json, Value};
 use std::fs;
 use std::process::Command;
@@ -171,9 +171,24 @@ macro_rules! manager_blocking_cmd {
 #[tauri::command]
 pub async fn accounts_list(state: State<'_, AppState>) -> Result<Value, String> {
     let mgr = state.manager.clone();
-    tokio::task::spawn_blocking(move || mgr.accounts_list())
+    let mut list = tokio::task::spawn_blocking(move || mgr.accounts_list())
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    if let Some(arr) = list.get_mut("accounts").and_then(Value::as_array_mut) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) {
+                if let Some(live) = state.browser.login_state(&id) {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert(
+                            "loginState".to_string(),
+                            serde_json::to_value(live).unwrap_or(Value::String("unknown".into())),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(list)
 }
 
 #[tauri::command]
@@ -193,7 +208,9 @@ pub async fn account_create(
             .and_then(Value::as_str)
             .and_then(|s| Platform::from_str(s).ok()),
     ) {
-        state.browser.register_account(&id, plat);
+        state
+            .browser
+            .register_account_with_login(&id, plat, LoginState::SignedOut);
     }
     events::emit_accounts_changed(&app, "created");
     Ok(created)
@@ -281,6 +298,65 @@ pub async fn batch_control(
     }
     events::emit_accounts_changed(&app, "batch");
     serde_json::to_value(results).map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn account_check_login(
+    state: State<'_, AppState>,
+    req: Request<'_>,
+) -> Result<Value, String> {
+    let body = req_json(&req);
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(id) = optional_account_id(&body) {
+        targets.push(id);
+    } else if let Some(arr) = body
+        .get("accountIds")
+        .or_else(|| body.get("account_ids"))
+        .and_then(Value::as_array)
+    {
+        for v in arr {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                targets.push(s.to_string());
+            }
+        }
+    } else {
+        targets = state
+            .manager
+            .registry()
+            .accounts
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+    }
+
+    let mut results = Vec::with_capacity(targets.len());
+    for id in targets {
+        let Ok(svc) = state.manager.account_service(&id) else {
+            results.push(json!({ "accountId": id, "ok": false, "error": "账号不存在" }));
+            continue;
+        };
+        let platform = svc.config().platform;
+        match state
+            .browser
+            .check_account_login_state(&id, platform, LoginProbeSource::ManualCheck)
+            .await
+        {
+            Ok((login_state, changed)) => results.push(json!({
+                "accountId": id,
+                "platform": platform,
+                "loginState": login_state,
+                "changed": changed,
+                "ok": true,
+            })),
+            Err(err) => results.push(json!({
+                "accountId": id,
+                "platform": platform,
+                "ok": false,
+                "error": err,
+            })),
+        }
+    }
+    Ok(json!({ "results": results }))
 }
 
 // ---------- Per-Account Embedded Browser Preview (3-State Parking) ----------

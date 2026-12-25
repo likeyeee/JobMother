@@ -127,6 +127,107 @@ impl From<AccountId> for String {
     }
 }
 
+/// Typed login state for an isolated platform account (makes illegal states unrepresentable).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoginState {
+    #[default]
+    Unknown,
+    Authenticated,
+    SignedOut,
+    Verification,
+}
+
+impl LoginState {
+    pub const ALL: [Self; 4] = [
+        Self::Unknown,
+        Self::Authenticated,
+        Self::SignedOut,
+        Self::Verification,
+    ];
+
+    /// Parse canonical probe script output; any unexpected/garbage string becomes `Unknown`.
+    pub fn from_probe_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "authenticated" => Self::Authenticated,
+            "signed-out" => Self::SignedOut,
+            "verification" => Self::Verification,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Authenticated => "authenticated",
+            Self::SignedOut => "signed-out",
+            Self::Verification => "verification",
+        }
+    }
+
+    pub const fn is_authenticated(self) -> bool {
+        matches!(self, Self::Authenticated)
+    }
+
+    /// Durable states persisted in `accounts.json` across restarts.
+    /// Transient `Unknown` / `Verification` never overwrite durable persistence.
+    pub const fn is_durable(self) -> bool {
+        matches!(self, Self::Authenticated | Self::SignedOut)
+    }
+
+    /// Default navigation target when opening the preview drawer for this account.
+    pub const fn initial_preview_action(self) -> &'static str {
+        if matches!(self, Self::SignedOut) {
+            "login"
+        } else {
+            "jobs"
+        }
+    }
+}
+
+/// Origin of a login-state observation fed into [`reconcile_login_state`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginProbeSource {
+    PageProbe,
+    ManualCheck,
+    SessionHydrated,
+    TaskAdapter,
+}
+
+/// Deterministic outcome of applying one login observation to an account's current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoginTransition {
+    pub next: LoginState,
+    pub changed: bool,
+    pub should_persist: bool,
+}
+
+/// Pure headless login-state transition function enforcing domain invariants:
+/// - Transient `Unknown` probes NEVER downgrade a known `Authenticated`/`SignedOut`/`Verification` state.
+/// - `SessionHydrated` with pending verification lifts `SignedOut` -> `Unknown` without falsely claiming `Authenticated`.
+/// - Only durable transitions (`Authenticated` / `SignedOut`) trigger disk persistence.
+pub fn reconcile_login_state(
+    current: LoginState,
+    observed: LoginState,
+    source: LoginProbeSource,
+) -> LoginTransition {
+    let next = match observed {
+        LoginState::Unknown => match source {
+            LoginProbeSource::SessionHydrated if current == LoginState::SignedOut => {
+                LoginState::Unknown
+            }
+            _ => current,
+        },
+        definitive => definitive,
+    };
+    let changed = next != current;
+    LoginTransition {
+        next,
+        changed,
+        should_persist: changed && next.is_durable(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountMeta {
     pub id: String,
@@ -136,6 +237,8 @@ pub struct AccountMeta {
     pub platform: Platform,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
+    pub login_state: LoginState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -109,8 +109,22 @@ export function createStore() {
     updateProgress: null,
 
     dirtyCards: new Set(),
+    checkingLoginIds: new Set(),
+    checkingAllLogins: false,
     patchRaf: 0,
   };
+}
+
+export const VALID_LOGIN_STATES = new Set(["authenticated", "signed-out", "verification", "unknown"]);
+
+export function normalizeLoginState(raw, legacyLoggedIn = undefined) {
+  if (typeof raw === "string") {
+    const s = raw.trim().toLowerCase();
+    if (VALID_LOGIN_STATES.has(s)) return s;
+  }
+  if (legacyLoggedIn === true) return "authenticated";
+  if (legacyLoggedIn === false) return "signed-out";
+  return "unknown";
 }
 
 export function countActiveAccounts(store) {
@@ -119,14 +133,25 @@ export function countActiveAccounts(store) {
   return n;
 }
 
-function normalizeCardStatus(raw, loginState, active, paused) {
+export function normalizeCardStatus(raw, loginState, active, paused) {
   if (paused || raw === "paused") return "paused";
   if (raw === "resting" || raw === "cooldown") return "cooldown";
-  if (raw === "needs_attention" || raw === "failed" || raw === "interrupted") return "needs_attention";
+  if (raw === "needs_attention" || raw === "failed" || raw === "interrupted" || loginState === "verification") {
+    return "needs_attention";
+  }
   if (active || raw === "running" || raw === "starting") return "running";
   if (raw === "completed") return "completed";
-  if (loginState === "signed-out" || loginState === "verification") return "login_required";
+  if (loginState === "signed-out") return "login_required";
   return "idle";
+}
+
+export function applyLoginStateToCard(card, nextLoginState) {
+  if (!card) return false;
+  const normalized = normalizeLoginState(nextLoginState);
+  const changed = card.loginState !== normalized;
+  card.loginState = normalized;
+  card.status = normalizeCardStatus(card.rawStatus || "idle", card.loginState, card.active, card.paused);
+  return changed;
 }
 
 export function normalizeCard(raw) {
@@ -141,7 +166,7 @@ export function normalizeCard(raw) {
   const rawStatus = r.status || r.run?.status || (r.active ? "running" : "idle");
   const active = !!(r.active || ["running", "starting"].includes(rawStatus));
   const paused = !!(r.paused || rawStatus === "paused");
-  const loginState = r.loginState || r.login_state || (r.loggedIn ? "authenticated" : "signed-out");
+  const loginState = normalizeLoginState(r.loginState ?? r.login_state ?? r.browser?.loginState, r.loggedIn);
   const status = normalizeCardStatus(rawStatus, loginState, active, paused);
   const pct = target > 0
     ? Math.min(100, Math.round(Math.max(sent / target, attempts > 0 && sent === 0 ? (attempts / target) * 0.25 : 0) * 100))
@@ -152,6 +177,7 @@ export function normalizeCard(raw) {
     alias: r.alias || r.name || r.id || "未命名账号",
     note: r.note || "",
     platform: r.platform || "boss",
+    rawStatus,
     status,
     active,
     paused,

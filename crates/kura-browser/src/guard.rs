@@ -376,14 +376,32 @@ pub fn login_state_js(platform: &str, profile_selector: Option<&str>) -> Option<
         ),
         "liepin" => Some(
             r#"(() => {
-  if (!['www.liepin.com', 'c.liepin.com'].includes(location.hostname)) return 'signed-out';
-  return Array.from(document.querySelectorAll('#header-quick-menu-user-info .header-quick-menu-username')).some(e => e.getClientRects().length) ? 'authenticated' : 'signed-out';
+  const { hostname, pathname } = location;
+  if (location.protocol !== 'https:') return 'unknown';
+  if (hostname === 'passport.liepin.com' || pathname.startsWith('/login')) return 'signed-out';
+  if (!['www.liepin.com', 'c.liepin.com'].includes(hostname)) return 'unknown';
+  const visible = (sel) => [...document.querySelectorAll(sel)].filter((e) => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');
+  if (visible('iframe[src*="captcha"], iframe[src*="verify"], .geetest_panel, .nc_wrapper').length) return 'verification';
+  if (visible('#header-quick-menu-user-info .header-quick-menu-username, .header-quick-menu-user-info .header-quick-menu-username, .user-name, .header-user .name').some((e) => e.innerText.trim())) return 'authenticated';
+  if (visible('a[href*="passport.liepin.com"], .header-quick-menu-login, #header-quick-menu-login').some((e) => /登录|注册/.test(e.innerText || ''))) return 'signed-out';
+  return 'unknown';
 })()"#.into(),
         ),
         "boss" => Some(
             r#"(() => {
-  if (location.hostname !== 'www.zhipin.com') return 'signed-out';
-  return Array.from(document.querySelectorAll('a[href*="/web/geek/recommend"]')).some(e => e.getClientRects().length && e.innerText.trim() && e.innerText.trim() !== '推荐') ? 'authenticated' : 'signed-out';
+  const { hostname, pathname } = location;
+  if (location.protocol !== 'https:') return 'unknown';
+  if (hostname !== 'www.zhipin.com') {
+    return hostname.endsWith('.zhipin.com') && /login|user/i.test(pathname) ? 'signed-out' : 'unknown';
+  }
+  const visible = (sel) => [...document.querySelectorAll(sel)].filter((e) => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');
+  if (pathname.startsWith('/web/user/safe/verify') || visible('iframe[src*="captcha"], iframe[src*="verify"], .geetest_panel, .geetest_box_wrap, #wrap-verify').length) return 'verification';
+  if (pathname.startsWith('/web/user')) return 'signed-out';
+  if (visible('a[href*="/web/geek/recommend"]').some((e) => { const t = (e.innerText || '').trim(); return !!t && t !== '推荐'; })) return 'authenticated';
+  if (visible('.nav-figure').some((e) => !!(e.innerText || '').trim() || !!e.querySelector('img'))) return 'authenticated';
+  if (visible('.user-nav a[href*="/web/geek/chat"], .user-nav a[href*="/web/geek/resume"], #header a[href*="/web/geek/chat"], #header a[href*="/web/geek/resume"]').length) return 'authenticated';
+  if (visible('a.header-login-btn, .user-nav a[href*="/web/user"], a[href*="/web/user/"].btn').some((e) => /登录|注册/.test(e.innerText || ''))) return 'signed-out';
+  return 'unknown';
 })()"#.into(),
         ),
         _ => None,

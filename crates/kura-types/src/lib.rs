@@ -6,10 +6,11 @@ pub mod platforms;
 pub mod traits;
 
 pub use accounts::{
-    account_webview_prefix, collect_override_keys, deep_merge_json, remove_json_paths,
-    validate_account_id, AccountEvent, AccountId, AccountMeta, AccountRegistry,
-    BatchAccountResult, DEFAULT_IDLE_UNLOAD_MINUTES, DEFAULT_LLM_MAX_CONCURRENCY,
-    DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_REGISTRY_VERSION, DEFAULT_SOFT_CONCURRENT_WARNING,
+    account_webview_prefix, collect_override_keys, deep_merge_json, reconcile_login_state,
+    remove_json_paths, validate_account_id, AccountEvent, AccountId, AccountMeta, AccountRegistry,
+    BatchAccountResult, LoginProbeSource, LoginState, LoginTransition, DEFAULT_IDLE_UNLOAD_MINUTES,
+    DEFAULT_LLM_MAX_CONCURRENCY, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_REGISTRY_VERSION,
+    DEFAULT_SOFT_CONCURRENT_WARNING,
 };
 
 pub use config::{

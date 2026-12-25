@@ -21,6 +21,7 @@ import {
   PRIVACY_KEY,
   SIDEBAR_KEY,
   THEME_KEY,
+  applyLoginStateToCard,
   countActiveAccounts,
   createStore,
   formatElapsed,
@@ -506,10 +507,65 @@ async function switchView(view) {
   render();
 }
 
+const LOGIN_STATE_LABELS = {
+  authenticated: "已登录",
+  "signed-out": "待扫码登录",
+  verification: "需要安全验证",
+  unknown: "暂未识别（请打开预览确认）",
+};
+
+async function checkAccountLogins(accountIds) {
+  const ids = (Array.isArray(accountIds) && accountIds.length ? accountIds : store.accountOrder)
+    .filter((id) => store.accounts.has(id) && !store.checkingLoginIds.has(id));
+  if (!ids.length) return;
+  const isBatch = ids.length > 1 || !Array.isArray(accountIds);
+  for (const id of ids) store.checkingLoginIds.add(id);
+  if (isBatch) store.checkingAllLogins = true;
+  render();
+  try {
+    const payload = ids.length === 1 ? { accountId: ids[0] } : { accountIds: ids };
+    const res = await invoke("account_check_login", payload);
+    const items = Array.isArray(res?.results) ? res.results : [];
+    const counts = { authenticated: 0, "signed-out": 0, verification: 0, unknown: 0, failed: 0 };
+    for (const item of items) {
+      if (!item?.ok) { counts.failed++; continue; }
+      const card = store.accounts.get(item.accountId);
+      if (card) applyLoginStateToCard(card, item.loginState);
+      const st = card?.loginState || "unknown";
+      counts[st] = (counts[st] || 0) + 1;
+    }
+    if (ids.length === 1 && items[0]) {
+      const card = store.accounts.get(ids[0]);
+      const name = card?.alias || ids[0];
+      if (!items[0].ok) {
+        toast(`检测「${name}」失败：${items[0].error || "未知错误"}`, "error");
+      } else {
+        const st = card?.loginState || "unknown";
+        toast(`「${name}」状态：${LOGIN_STATE_LABELS[st] || st}`, st === "authenticated" ? "ok" : st === "unknown" ? "info" : "warn");
+      }
+    } else {
+      const parts = [];
+      if (counts.authenticated) parts.push(`${counts.authenticated} 个已登录`);
+      if (counts["signed-out"]) parts.push(`${counts["signed-out"]} 个待登录`);
+      if (counts.verification) parts.push(`${counts.verification} 个需验证`);
+      if (counts.unknown) parts.push(`${counts.unknown} 个未识别`);
+      if (counts.failed) parts.push(`${counts.failed} 个失败`);
+      toast(`状态检测完成：${parts.join("，") || "无账号"}`, counts.failed || counts.verification ? "warn" : "ok");
+    }
+  } catch (err) {
+    toast(`检测账号状态失败：${errMsg(err)}`, "error");
+  } finally {
+    for (const id of ids) store.checkingLoginIds.delete(id);
+    if (isBatch) store.checkingAllLogins = false;
+    render();
+  }
+}
+
 function buildCommands() {
   return [
     ...NAV_ITEMS.map((n) => ({ id: `v-${n.id}`, title: n.label, group: "导航", icon: n.icon, run: () => switchView(n.id) })),
     { id: "act-add", title: "添加平台账号", group: "操作", icon: "plus", run: () => { store.addAccountOpen = true; render(); } },
+    { id: "act-check-login", title: "检测全部账号登录状态", group: "操作", icon: "shield", run: () => checkAccountLogins(null) },
     { id: "act-update", title: "检查软件更新", group: "操作", icon: "download", run: () => checkAppUpdate({ silent: false }) },
     { id: "act-privacy", title: store.privacyMasked ? "关闭隐私遮罩" : "开启隐私遮罩", group: "操作", icon: "eye", run: () => { applyPrivacy(!store.privacyMasked); render(); } },
     { id: "act-theme", title: "切换深浅色主题", group: "操作", icon: "sun", run: () => { applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"); render(); } },
@@ -880,6 +936,12 @@ appEl.addEventListener("click", async (ev) => {
     return;
   }
   if (ds.acctPreview) return openPreview(ds.acctPreview);
+  if (ds.acctCheckLogin) return checkAccountLogins([ds.acctCheckLogin]);
+  if (ds.pvCheckLogin) return checkAccountLogins([ds.pvCheckLogin]);
+  if (ds.checkLoginAll !== undefined) {
+    const selected = [...store.selectedIds].filter((id) => store.accounts.has(id));
+    return checkAccountLogins(selected.length ? selected : null);
+  }
   if (ds.closePreview !== undefined) { store.previewAccountId = null; syncPreviewViewport(true); return render(); }
   if (ds.pvNav && store.previewAccountId) return navigatePreview(store.previewAccountId, ds.pvNav, "操作失败");
   if (ds.acctConfig) return openConfigDrawer(ds.acctConfig);
@@ -1613,10 +1675,29 @@ async function handleAppEvent(ev) {
     return;
   }
   if (ev.type === "accounts_changed") { await loadAccounts(); await syncHolidayState(); return render(); }
+  if (ev.type === "browser_state" && acctId) {
+    const card = store.accounts.get(acctId);
+    const nextLogin = ev.payload?.loginState ?? ev.payload?.login_state;
+    if (card && nextLogin !== undefined) {
+      const changed = applyLoginStateToCard(card, nextLogin);
+      if (changed) {
+        queueCardPatch(acctId);
+        if (store.previewAccountId === acctId) render();
+      }
+    }
+    return;
+  }
   if (ev.type === "browser_tabs" && acctId) {
     const card = store.accounts.get(acctId);
-    if (card) card.browser = { ...card.browser, ...ev.payload };
-    if (store.previewAccountId === acctId) render();
+    let loginChanged = false;
+    if (card) {
+      card.browser = { ...card.browser, ...ev.payload };
+      if (ev.payload?.loginState !== undefined) {
+        loginChanged = applyLoginStateToCard(card, ev.payload.loginState);
+        if (loginChanged) queueCardPatch(acctId);
+      }
+    }
+    if (store.previewAccountId === acctId || loginChanged) render();
     return;
   }
   if (ev.type === "task_event" && acctId) {

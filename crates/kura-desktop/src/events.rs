@@ -54,6 +54,25 @@ pub fn emit_browser_tabs(app: &AppHandle, account_id: &str, payload: Value) {
     emit_event(app, Some(account_id.to_string()), "browser_tabs", payload);
 }
 
+pub fn emit_browser_login_state(
+    app: &AppHandle,
+    account_id: &str,
+    platform: kura_types::Platform,
+    login_state: kura_types::LoginState,
+) {
+    emit_event(
+        app,
+        Some(account_id.to_string()),
+        "browser_state",
+        json!({
+            "type": "browser_state",
+            "platform": platform,
+            "loginState": login_state,
+            "login_state": login_state,
+        }),
+    );
+}
+
 /// Build the normalized `file_drag` event payload (`enter` | `over` | `drop` | `leave`).
 pub fn build_file_drag_payload(
     phase: &str,

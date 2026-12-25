@@ -3,8 +3,13 @@ use crate::session_import::{CookieSameSite, ValidatedCookie};
 use crate::spotlight_win::SpotlightRouter;
 use kura_browser::anti_bot::CHROME_ENVIRONMENT_JS;
 use kura_browser::guard::{fit_measure_js, FitMeasurement, FitState};
+#[cfg(windows)]
+use kura_browser::guard::login_state_js;
 use kura_browser::spotlight::SpotlightRect;
-use kura_types::{account_webview_prefix, allowed_url, platform_for_url, Platform};
+use kura_types::{
+    account_webview_prefix, allowed_url, platform_for_url, reconcile_login_state,
+    LoginProbeSource, LoginState, Platform,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -170,6 +175,8 @@ pub struct TabMeta {
 
 struct AccountBrowserState {
     platform: Platform,
+    login_state: LoginState,
+    login_probe_seq: u64,
     active_tab: Option<String>,
     tabs: HashMap<String, TabMeta>,
     tab_order: Vec<String>,
@@ -185,6 +192,8 @@ impl AccountBrowserState {
     fn new(platform: Platform) -> Self {
         Self {
             platform,
+            login_state: LoginState::Unknown,
+            login_probe_seq: 0,
             active_tab: None,
             tabs: HashMap::new(),
             tab_order: Vec::new(),
@@ -214,11 +223,15 @@ impl AccountBrowserState {
     }
 }
 
+type LoginStateHandler = Arc<dyn Fn(&str, LoginState, LoginProbeSource) -> LoginState + Send + Sync>;
+
 struct Inner {
     preview_account: Option<String>,
     preview_viewport: ViewportBounds,
+    preview_watch_seq: u64,
     running_accounts: HashSet<String>,
     accounts: HashMap<String, AccountBrowserState>,
+    on_login_state: Option<LoginStateHandler>,
 }
 
 /// Manages isolated per-account embedded recruitment WebView2 sessions (`./data/accounts/<id>/profile`)
@@ -257,8 +270,10 @@ impl WebViewHost {
             inner: Arc::new(Mutex::new(Inner {
                 preview_account: None,
                 preview_viewport: ViewportBounds::default(),
+                preview_watch_seq: 0,
                 running_accounts: HashSet::new(),
                 accounts: HashMap::new(),
+                on_login_state: None,
             })),
         }
     }
@@ -271,12 +286,66 @@ impl WebViewHost {
         &self.spotlight
     }
 
+    pub fn set_login_state_handler<F>(&self, handler: F)
+    where
+        F: Fn(&str, LoginState, LoginProbeSource) -> LoginState + Send + Sync + 'static,
+    {
+        self.lock().on_login_state = Some(Arc::new(handler));
+    }
+
     pub fn register_account(&self, account_id: &str, platform: Platform) {
         self.lock()
             .accounts
             .entry(account_id.to_string())
             .or_insert_with(|| AccountBrowserState::new(platform))
             .platform = platform;
+    }
+
+    pub fn register_account_with_login(
+        &self,
+        account_id: &str,
+        platform: Platform,
+        login_state: LoginState,
+    ) {
+        let mut g = self.lock();
+        let st = g
+            .accounts
+            .entry(account_id.to_string())
+            .or_insert_with(|| AccountBrowserState::new(platform));
+        st.platform = platform;
+        st.login_state = login_state;
+    }
+
+    pub fn login_state(&self, account_id: &str) -> Option<LoginState> {
+        self.lock().accounts.get(account_id).map(|st| st.login_state)
+    }
+
+    fn apply_observed_login_state(
+        &self,
+        account_id: &str,
+        observed: LoginState,
+        source: LoginProbeSource,
+    ) -> (LoginState, bool) {
+        let (prev, platform, handler) = {
+            let g = self.lock();
+            let Some(st) = g.accounts.get(account_id) else {
+                return (LoginState::Unknown, false);
+            };
+            (st.login_state, st.platform, g.on_login_state.clone())
+        };
+        let next = match handler {
+            Some(cb) => cb(account_id, observed, source),
+            None => reconcile_login_state(prev, observed, source).next,
+        };
+        let changed = next != prev;
+        if changed {
+            if let Some(st) = self.lock().accounts.get_mut(account_id) {
+                st.login_state = next;
+            }
+            events::emit_browser_login_state(&self.app, account_id, platform, next);
+            self.emit_tabs(account_id);
+        }
+        (next, changed)
     }
 
     #[cfg(windows)]
@@ -346,6 +415,7 @@ impl WebViewHost {
             "activeUrl": active.map(|t| t.url.as_str()).unwrap_or(""),
             "activeTitle": active.map(|t| t.title.as_str()).unwrap_or(""),
             "loading": active.map(|t| t.loading).unwrap_or(false),
+            "loginState": st.login_state,
             "visible": is_preview,
             "runningInBackground": is_running && !is_preview,
             "tabs": tabs,
@@ -381,7 +451,7 @@ impl WebViewHost {
             .filter(|s| !s.trim().is_empty())
             .filter(|_| normalized.visible);
 
-        let (fit_target, should_fit) = {
+        let (fit_target, should_fit, watch_target) = {
             let mut g = self.lock();
             let prev_acct = g.preview_account.clone();
             let prev_vp = g.preview_viewport.clone();
@@ -402,7 +472,19 @@ impl WebViewHost {
                     .and_then(|st| st.active_tab.clone())
                     .map(|tid| (acct.clone(), tid))
             });
-            (fit_target, prev_acct != visible_preview || resized)
+            let watch_target = if prev_acct != visible_preview {
+                g.preview_watch_seq = g.preview_watch_seq.wrapping_add(1);
+                let seq = g.preview_watch_seq;
+                visible_preview.as_ref().and_then(|acct| {
+                    g.accounts
+                        .get(acct)
+                        .filter(|st| st.login_state != LoginState::Authenticated)
+                        .map(|_| (acct.clone(), seq))
+                })
+            } else {
+                None
+            };
+            (fit_target, prev_acct != visible_preview || resized, watch_target)
         };
 
         self.spotlight.set_preview(
@@ -415,6 +497,9 @@ impl WebViewHost {
             if let Some((acct, tid)) = fit_target {
                 self.schedule_fit_tab(acct, tid, false, 120);
             }
+        }
+        if let Some((acct, seq)) = watch_target {
+            self.spawn_preview_login_watcher(acct, seq);
         }
         (visible_preview, normalized)
     }
@@ -721,6 +806,11 @@ impl WebViewHost {
             })
             .on_document_title_changed(move |_wv, title| {
                 host_title.update_tab_meta(&acct_title, &tid_title, |t| t.title = title);
+                host_title.schedule_login_probe(
+                    acct_title.clone(),
+                    tid_title.clone(),
+                    LoginProbeSource::PageProbe,
+                );
             })
             .on_page_load(move |wv, payload| {
                 let loading = payload.event() == PageLoadEvent::Started;
@@ -734,6 +824,11 @@ impl WebViewHost {
                 if !loading {
                     host_load.refresh_history_flags(&acct_load, &tid_load, &wv);
                     host_load.schedule_fit_tab(acct_load.clone(), tid_load.clone(), true, 180);
+                    host_load.schedule_login_probe(
+                        acct_load.clone(),
+                        tid_load.clone(),
+                        LoginProbeSource::PageProbe,
+                    );
                 }
             });
 
@@ -1306,8 +1401,20 @@ impl WebViewHost {
             let (injected_count, user_agent_applied) = rx
                 .await
                 .map_err(|_| "注入 WebView2 登录态被中断".to_string())??;
+            if injected_count > 0 {
+                self.apply_observed_login_state(
+                    account_id,
+                    LoginState::Unknown,
+                    LoginProbeSource::SessionHydrated,
+                );
+            }
             self.apply_all_states();
             self.emit_tabs(account_id);
+            self.schedule_login_probe(
+                account_id.to_string(),
+                tab_id,
+                LoginProbeSource::SessionHydrated,
+            );
             Ok(HydrationResult {
                 injected_count,
                 user_agent_applied,
@@ -1318,6 +1425,170 @@ impl WebViewHost {
             let _ = (tab_id, cookies, user_agent);
             Err("当前系统暂不支持 WebView2 CookieManager 注入。".into())
         }
+    }
+
+    #[cfg(windows)]
+    async fn probe_tab_login_state(&self, tab_id: &str, platform: Platform) -> LoginState {
+        let Some(expr) = login_state_js(platform.as_str(), None) else {
+            return LoginState::Unknown;
+        };
+        let backend = self.backend_for_tab(tab_id);
+        let resp = tokio::time::timeout(
+            Duration::from_millis(2500),
+            backend.call_cdp(
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true }),
+            ),
+        )
+        .await;
+        match resp {
+            Ok(Ok(val)) => val
+                .pointer("/result/value")
+                .and_then(|v| v.as_str())
+                .map(LoginState::from_probe_str)
+                .unwrap_or(LoginState::Unknown),
+            _ => LoginState::Unknown,
+        }
+    }
+
+    #[cfg(not(windows))]
+    async fn probe_tab_login_state(&self, _tab_id: &str, _platform: Platform) -> LoginState {
+        LoginState::Unknown
+    }
+
+    /// Schedule a debounced multi-attempt DOM login probe (250ms -> 1000ms -> 2500ms) for SPA hydration.
+    pub fn schedule_login_probe(
+        &self,
+        account_id: String,
+        tab_id: String,
+        source: LoginProbeSource,
+    ) {
+        let (seq, platform) = {
+            let mut g = self.lock();
+            let Some(st) = g.accounts.get_mut(&account_id) else {
+                return;
+            };
+            if !st.tabs.contains_key(&tab_id) {
+                return;
+            }
+            st.login_probe_seq = st.login_probe_seq.wrapping_add(1);
+            (st.login_probe_seq, st.platform)
+        };
+        let this = self.clone();
+        tauri::async_runtime::spawn(async move {
+            for delay_ms in [250u64, 850, 1500] {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let still_current = this
+                    .lock()
+                    .accounts
+                    .get(&account_id)
+                    .is_some_and(|st| st.login_probe_seq == seq && st.tabs.contains_key(&tab_id));
+                if !still_current {
+                    return;
+                }
+                let observed = this.probe_tab_login_state(&tab_id, platform).await;
+                if observed != LoginState::Unknown {
+                    this.apply_observed_login_state(&account_id, observed, source);
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Lightweight QR-scan watcher active ONLY while preview is open on a non-authenticated account.
+    /// Exits immediately once `Authenticated` or preview closes (0% CPU when idle/logged-in).
+    fn spawn_preview_login_watcher(&self, account_id: String, watch_seq: u64) {
+        let this = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1600)).await;
+                let probe_target = {
+                    let g = this.lock();
+                    if g.preview_watch_seq != watch_seq
+                        || g.preview_account.as_deref() != Some(account_id.as_str())
+                        || !g.preview_viewport.visible
+                    {
+                        return;
+                    }
+                    let Some(st) = g.accounts.get(&account_id) else {
+                        return;
+                    };
+                    if st.login_state == LoginState::Authenticated {
+                        return;
+                    }
+                    st.active_tab.clone().map(|tid| (tid, st.platform))
+                };
+                if let Some((tab_id, platform)) = probe_target {
+                    let observed = this.probe_tab_login_state(&tab_id, platform).await;
+                    if observed != LoginState::Unknown {
+                        let (next, _) = this.apply_observed_login_state(
+                            &account_id,
+                            observed,
+                            LoginProbeSource::PageProbe,
+                        );
+                        if next == LoginState::Authenticated {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Explicitly verify an account's live login state. Uses the existing tab read-only when open;
+    /// otherwise spins up a hidden WebView2 on `jobs_url`, probes, persists, and frees the temp tab.
+    pub async fn check_account_login_state(
+        &self,
+        account_id: &str,
+        platform: Platform,
+        source: LoginProbeSource,
+    ) -> Result<(LoginState, bool), String> {
+        self.register_account(account_id, platform);
+        let existing_tab = self.active_tab_id(account_id);
+        let (tab_id, created_temp) = match existing_tab {
+            Some(tid) => (tid, false),
+            None => (
+                self.create_tab_inner(account_id, platform, platform.jobs_url().to_string(), false)
+                    .await?,
+                true,
+            ),
+        };
+
+        let mut observed = LoginState::Unknown;
+        let max_attempts = if created_temp { 20 } else { 5 };
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
+            let loading = self
+                .lock()
+                .accounts
+                .get(account_id)
+                .and_then(|st| st.tabs.get(&tab_id))
+                .is_some_and(|t| t.loading);
+            if created_temp && loading && attempt < 6 {
+                continue;
+            }
+            observed = self.probe_tab_login_state(&tab_id, platform).await;
+            if observed != LoginState::Unknown {
+                break;
+            }
+        }
+
+        let result = self.apply_observed_login_state(account_id, observed, source);
+
+        if created_temp {
+            let should_unload = {
+                let g = self.lock();
+                g.preview_account.as_deref() != Some(account_id)
+                    && !g.running_accounts.contains(account_id)
+            };
+            if should_unload {
+                self.unload_account_webviews(account_id);
+            }
+        }
+
+        Ok(result)
     }
 }
 
