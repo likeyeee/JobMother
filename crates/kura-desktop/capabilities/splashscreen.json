@@ -1,0 +1,8 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability.json",
+  "identifier": "splashscreen",
+  "description": "Minimal capability strictly for the frameless JobMother splashscreen window to signal completion.",
+  "windows": ["splashscreen"],
+  "webviews": ["splashscreen"],
+  "permissions": ["core:default"]
+}

@@ -1,0 +1,29 @@
+[package]
+name = "kura-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Embedded browser automation engine, CDP drivers, anti-bot emulation, and passive capture state machines for OpenKura"
+
+[features]
+default = []
+webview2-native = ["dep:webview2-com", "dep:windows", "dep:windows-core"]
+
+[dependencies]
+kura-types = { workspace = true }
+async-trait = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = { version = "0.39", optional = true }
+windows = { version = "0.62", optional = true, features = ["Win32_Foundation", "Win32_System_Com"] }
+windows-core = { version = "0.62", optional = true }

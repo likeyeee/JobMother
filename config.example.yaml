@@ -1,0 +1,85 @@
+# JobMother configuration template (copy to ./data/global-preset.yaml or ./data/desktop.yaml)
+# 100% compatible with legacy desktop.yaml exports.
+
+platform: boss
+platform_filters: {}
+state_dir: ./data
+
+browser:
+  channel: chrome
+  cdp_url: null
+  headless: false
+  timeout_seconds: 20
+  login_timeout_seconds: 300
+
+search:
+  keywords:
+    - AI应用
+    - AI产品经理
+    - 大模型
+  city: 全国
+  filters: {}
+  max_jobs: null
+  max_scrolls: null
+  limits_version: 1
+
+match:
+  mode: precise
+  target_roles: []
+  title_any: []
+  legacy_title_reviewed: true
+  exclude: []
+  exclude_companies: []
+  description_all: []
+  salary_min: null
+  salary_max: null
+  unknown_salary: skip
+  business:
+    enabled: false
+    include_any: []
+    exclude: []
+
+message:
+  mode: custom
+  template: 您好，我对贵公司的{title}岗位很感兴趣，希望进一步了解岗位要求和团队情况，方便交流吗？
+  instructions: 结合这个岗位最相关的真实经历或技能，简洁说明匹配点，表达应聘意愿并邀请交流。
+  job51_greeting: false
+  job58_greeting: false
+  yupao_send_resume: false
+
+run:
+  max_sends: 5
+  daily_limit: null
+  daily_limit_custom: false
+  action_delay:
+    - 0.6
+    - 1.4
+  job_delay:
+    - 8.0
+    - 16.0
+  cooldown_every: 5
+  cooldown_seconds:
+    - 30.0
+    - 60.0
+  max_errors: 3
+
+llm:
+  provider: openai-compat
+  # Leave null to read KURA_LLM_BASE_URL or configure in Settings drawer.
+  base_url: null
+  api_key_env: KURA_LLM_API_KEY
+  model: deepseek-chat
+  system_prompt: >-
+    你以我的身份与招聘者交流，使用自然、礼貌、简洁的中文。只依据我提供的个人背景和对话事实回答，不编造工作经历、技能、薪资、联系方式或可面试时间；信息不足时向对方澄清或保留待我补充。不主动提出、也不答应添加微信、QQ 等平台外联系方式或到平台外沟通；对方要求时礼貌说明先在平台内沟通，联系方式由我本人决定。只输出可以直接发送的回复正文，不附解释、分析、标题或引号。优先完整回答实际问题，长度随内容决定，不为凑字数重复，也不为缩短而遗漏要点。
+  temperature: 0.7
+  context_messages: 20
+
+auto_reply:
+  liepin_transport: hybrid
+  interval_seconds: 30
+  settle_seconds: 2.0
+
+schedule:
+  batches: []
+
+selectors: {}

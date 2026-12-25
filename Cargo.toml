@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kura-types",
+    "crates/kura-storage",
+    "crates/kura-ai",
+    "crates/kura-browser",
+    "crates/kura-adapters-a",
+    "crates/kura-adapters-b",
+    "crates/kura-engine",
+    "crates/kura-cli",
+    "crates/kura-desktop",
+    "tests",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+authors = ["OpenKura Contributors"]
+repository = "https://github.com/open-kura/open-kura"
+
+[workspace.dependencies]
+kura-types = { path = "crates/kura-types" }
+kura-storage = { path = "crates/kura-storage" }
+kura-ai = { path = "crates/kura-ai" }
+kura-browser = { path = "crates/kura-browser" }
+kura-adapters-a = { path = "crates/kura-adapters-a" }
+kura-adapters-b = { path = "crates/kura-adapters-b" }
+kura-engine = { path = "crates/kura-engine" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "process", "io-util", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yml = "0.0.12"
+rusqlite = { version = "0.31", features = ["bundled", "modern_sqlite"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+regex = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+rand = "0.8"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+csv = "1"
+fs2 = "0.4"
+unicode-normalization = "0.1"
+encoding_rs = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml = "0.37"
+lopdf = "0.34"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

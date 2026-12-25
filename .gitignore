@@ -1,0 +1,28 @@
+# Build artifacts
+/target/
+*.pdb
+
+# Portable runtime data (database, configs, profiles, logs, cached resumes)
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.lock
+resume.json
+desktop.yaml
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.key
+*.enc
+*.pem
+*secret*.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

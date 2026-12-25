@@ -1,0 +1,347 @@
+//! Greeting generation, Zhaopin UTF-16/500 & evidence grounding, and reply fact-policy guards.
+//!
+//! Mirrors `src/boss_cli/zhaopin_greetings.py`, `src/boss_cli/resume.py`,
+//! `src/boss_cli/replies.py`, and `desktop/llm.cjs`.
+
+use std::sync::OnceLock;
+
+use kura_types::config::{Config, LlmConfig};
+use kura_types::error::KuraError;
+use kura_types::models::Job;
+use kura_types::platforms::Platform;
+use regex::Regex;
+use serde_json::{json, Value};
+
+use crate::prompts::{
+    GREETING_BASE_PROMPT, GREETING_POLICY_DEFAULT, GREETING_POLICY_LIEPIN,
+    GREETING_POLICY_ZHAOPIN, GREETING_ZHAOPIN_PROMPT, MAX_PROMPT_UTF16,
+    MAX_ZHAOPIN_GREETING_UTF16, REPLY_CONTEXT_SYSTEM_PREFIX, REPLY_FACT_POLICY,
+};
+use crate::resume::{ResumeDocument, ResumeProfile, MAX_TEXT_CHARS};
+use crate::source_text::{compact, py_json_dumps, sha256_hex, utf16_len};
+
+/// Validate Zhaopin greeting text against the website textarea UTF-16 `maxlength="500"`.
+/// Never silently truncates.
+pub fn validate_zhaopin_greeting(message: &str) -> Result<String, KuraError> {
+    if message.trim().is_empty() {
+        return Err(KuraError::NeedsAttention(
+            "智联招呼内容为空，未发起投递".into(),
+        ));
+    }
+    if utf16_len(message) > MAX_ZHAOPIN_GREETING_UTF16 {
+        return Err(KuraError::NeedsAttention(
+            "智联招呼超过网站 500 字上限，请缩短表达要求或模板后重试；未截断或投递".into(),
+        ));
+    }
+    Ok(message.trim().to_string())
+}
+
+/// Validate Zhaopin greeting evidence anchors/quotes and block ungrounded English skill tokens.
+pub fn validate_greeting_evidence(
+    message: &str,
+    evidence: &Value,
+    resume_text: &str,
+    job_title: &str,
+    job_company: &str,
+) -> Result<(), KuraError> {
+    let arr = evidence
+        .as_array()
+        .ok_or_else(|| KuraError::Ai("智联招呼缺少可核对的简历依据".into()))?;
+    if arr.is_empty() || arr.len() > 3 {
+        return Err(KuraError::Ai("智联招呼缺少可核对的简历依据".into()));
+    }
+    let source = compact(resume_text);
+    let body = compact(message);
+    for item in arr {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| KuraError::Ai("智联招呼的简历依据格式无效".into()))?;
+        if obj.len() != 2 || !obj.contains_key("anchor") || !obj.contains_key("quote") {
+            return Err(KuraError::Ai("智联招呼的简历依据格式无效".into()));
+        }
+        let anchor_raw = obj
+            .get("anchor")
+            .and_then(Value::as_str)
+            .ok_or_else(|| KuraError::Ai("智联招呼的简历依据不是文字".into()))?;
+        let quote_raw = obj
+            .get("quote")
+            .and_then(Value::as_str)
+            .ok_or_else(|| KuraError::Ai("智联招呼的简历依据不是文字".into()))?;
+        let anchor = compact(anchor_raw);
+        let quote = compact(quote_raw);
+        let anchor_len = anchor.chars().count();
+        let quote_len = quote.chars().count();
+        if !((3..=80).contains(&anchor_len)
+            && (12..=600).contains(&quote_len)
+            && source.contains(&quote)
+            && quote.contains(&anchor)
+            && body.contains(&anchor))
+        {
+            return Err(KuraError::Ai(
+                "智联招呼引用的依据无法在简历原文和正文中对应，未发起投递".into(),
+            ));
+        }
+    }
+
+    // Reject new English skill names copied from the JD (including Office/Excel).
+    // Job title and company name are references to the role, not applicant claims.
+    static EN_TERM_RE: OnceLock<Regex> = OnceLock::new();
+    let re = EN_TERM_RE.get_or_init(|| Regex::new(r"[A-Za-z][A-Za-z0-9+#]*").expect("valid regex"));
+    let claims = message.replace(job_title, "").replace(job_company, "");
+    let source_lower = source.to_lowercase();
+    for m in re.find_iter(&claims) {
+        let term = m.as_str();
+        let lower = term.to_lowercase();
+        if term.len() >= 2 && lower != "hr" && !source_lower.contains(&lower) {
+            return Err(KuraError::Ai(format!(
+                "智联招呼出现简历原文未提供的词语“{term}”，请调整表达后重新生成"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Build the Python-compatible SHA-256 cache key for `greetings`.
+pub fn greeting_input_hash(job: &Job, resume: &ResumeDocument, config: &Config) -> String {
+    let policy = match job.platform {
+        Platform::Zhaopin => GREETING_POLICY_ZHAOPIN,
+        Platform::Liepin => GREETING_POLICY_LIEPIN,
+        _ => GREETING_POLICY_DEFAULT,
+    };
+    let inputs = json!({
+        "policy": policy,
+        "job": job,
+        "resume": resume.revision(),
+        "llm": config.llm,
+        "instructions": config.message.instructions,
+    });
+    sha256_hex(py_json_dumps(&inputs).as_bytes())
+}
+
+/// Build `/chat/completions` messages array for `generateGreeting`.
+pub fn build_greeting_messages(
+    system_prompt: &str,
+    job: &Value,
+    resume_text: &str,
+    profile: &ResumeProfile,
+    instructions: &str,
+    grounded_zhaopin: bool,
+) -> Result<Value, KuraError> {
+    if system_prompt.trim().is_empty()
+        || system_prompt.chars().count() > 20_000
+        || resume_text.trim().is_empty()
+        || resume_text.chars().count() > MAX_TEXT_CHARS
+        || instructions.chars().count() > 4000
+    {
+        return Err(KuraError::Ai("请先分析简历并检查模型与招呼配置".into()));
+    }
+    profile
+        .clone()
+        .validate_and_normalize()
+        .map_err(|e| KuraError::Ai(e.to_string()))?;
+
+    let title = job.get("title").and_then(Value::as_str).unwrap_or("");
+    let company = job.get("company").and_then(Value::as_str).unwrap_or("");
+    let description = job.get("description").and_then(Value::as_str).unwrap_or("");
+    if title.trim().is_empty() || company.trim().is_empty() || description.trim().is_empty() {
+        return Err(KuraError::Ai("请先分析简历并检查模型与招呼配置".into()));
+    }
+
+    let position = json!({
+        "title": title,
+        "company": company,
+        "location": job.get("location").and_then(Value::as_str).unwrap_or(""),
+        "salary": job.get("salary").and_then(Value::as_str).unwrap_or(""),
+        "experience": job.get("experience").and_then(Value::as_str).unwrap_or(""),
+        "education": job.get("education").and_then(Value::as_str).unwrap_or(""),
+        "tags": job.get("tags").and_then(Value::as_str).unwrap_or(""),
+        "description": description,
+    });
+    if serde_json::to_string(&position)
+        .unwrap_or_default()
+        .chars()
+        .count()
+        > 60_000
+    {
+        return Err(KuraError::Ai("职位资料过长，未生成招呼".into()));
+    }
+
+    let mut msgs = vec![
+        json!({ "role": "system", "content": system_prompt }),
+        json!({ "role": "system", "content": GREETING_BASE_PROMPT }),
+    ];
+    if grounded_zhaopin {
+        msgs.push(json!({ "role": "system", "content": GREETING_ZHAOPIN_PROMPT }));
+    }
+    let user_content = serde_json::to_string(&json!({
+        "resume": { "text": resume_text, "profile": profile },
+        "job": position,
+        "greetingInstructions": instructions,
+    }))
+    .map_err(|_| KuraError::Ai("招呼请求序列化失败".into()))?;
+    msgs.push(json!({ "role": "user", "content": user_content }));
+    Ok(Value::Array(msgs))
+}
+
+pub fn parse_zhaopin_greeting_draft(raw: &str) -> Result<(String, Value), KuraError> {
+    let draft: Value = serde_json::from_str(raw)
+        .map_err(|_| KuraError::Ai("智联招呼未返回简历依据，未生成可发送正文".into()))?;
+    let message = draft
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| KuraError::Ai("智联招呼正文或简历依据缺失，未生成可发送正文".into()))?
+        .to_string();
+    let evidence = draft
+        .get("evidence")
+        .filter(|v| v.is_array())
+        .cloned()
+        .ok_or_else(|| KuraError::Ai("智联招呼正文或简历依据缺失，未生成可发送正文".into()))?;
+    Ok((message, evidence))
+}
+
+/// Append `REPLY_FACT_POLICY` to a request-scoped copy of `llm_config`, enforcing UTF-16 <= 20,000.
+/// Never mutates the saved persona prompt and never silently truncates.
+pub fn reply_request_config(llm_config: &LlmConfig) -> Result<LlmConfig, KuraError> {
+    let mut effective = llm_config.clone();
+    let prompt = format!("{}\n\n{}", effective.system_prompt, REPLY_FACT_POLICY);
+    if utf16_len(&prompt) > MAX_PROMPT_UTF16 {
+        return Err(KuraError::Ai(
+            "个人提示词与回复事实边界合计超过 20,000 字，请缩短个人提示词后重新生成；未截断或调用模型"
+                .into(),
+        ));
+    }
+    effective.system_prompt = prompt;
+    Ok(effective)
+}
+
+/// Build `/chat/completions` messages array for `generateReply`.
+pub fn build_reply_messages(
+    effective_system_prompt: &str,
+    messages: &[Value],
+    job: &Value,
+) -> Result<Value, KuraError> {
+    if effective_system_prompt.trim().is_empty()
+        || utf16_len(effective_system_prompt) > MAX_PROMPT_UTF16
+        || messages.is_empty()
+        || messages.len() > 50
+    {
+        return Err(KuraError::Ai("模型配置或会话内容无效，请重新读取对话".into()));
+    }
+    let mut built = Vec::with_capacity(messages.len() + 2);
+    built.push(json!({ "role": "system", "content": effective_system_prompt }));
+    let title: String = job
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+    let company: String = job
+        .get("company")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+    let context_json = serde_json::to_string(&json!({ "title": title, "company": company }))
+        .unwrap_or_else(|_| "{}".into());
+    built.push(json!({
+        "role": "system",
+        "content": format!("{REPLY_CONTEXT_SYSTEM_PREFIX}{context_json}")
+    }));
+
+    let mut last_role = "";
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+        if !matches!(role, "user" | "assistant")
+            || content.trim().is_empty()
+            || content.chars().count() > 4000
+        {
+            return Err(KuraError::Ai("模型配置或会话内容无效，请重新读取对话".into()));
+        }
+        last_role = role;
+        built.push(json!({ "role": role, "content": content }));
+    }
+    if last_role != "user" {
+        return Err(KuraError::Ai("模型配置或会话内容无效，请重新读取对话".into()));
+    }
+    Ok(Value::Array(built))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zhaopin_greeting_enforces_utf16_500_limit_with_emoji() {
+        // 500 ASCII chars -> OK
+        let exact = "a".repeat(500);
+        assert!(validate_zhaopin_greeting(&exact).is_ok());
+
+        // 499 'a' + 1 emoji (2 UTF-16 code units) = 501 -> rejected!
+        let over = format!("{}😀", "a".repeat(499));
+        let err = validate_zhaopin_greeting(&over).unwrap_err().to_string();
+        assert!(err.contains("500 字上限"), "got: {err}");
+    }
+
+    #[test]
+    fn zhaopin_evidence_grounding_and_english_token_check() {
+        let resume = "负责Rust与Tokio异步服务开发，独立完成表单校验与状态同步逻辑优化。";
+        let good_msg = "您好，看到贵司招聘Golang开发，我曾独立完成表单校验与状态同步，熟悉Rust与Tokio。";
+        let evidence = json!([{
+            "anchor": "表单校验",
+            "quote": "独立完成表单校验与状态同步逻辑优化"
+        }]);
+        // "Golang" appears in job.title -> allowed!
+        assert!(
+            validate_greeting_evidence(good_msg, &evidence, resume, "Golang开发", "示例科技")
+                .is_ok()
+        );
+
+        // "Excel" not in resume or job title/company -> rejected!
+        let bad_skill_msg = "您好，我熟悉Excel与表单校验。";
+        let err = validate_greeting_evidence(
+            bad_skill_msg,
+            &evidence,
+            resume,
+            "行政专员",
+            "示例科技",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Excel"), "got: {err}");
+
+        // Anchor missing from message -> rejected!
+        let missing_anchor = "您好，看到贵司招聘行政专员，希望能交流。";
+        assert!(validate_greeting_evidence(
+            missing_anchor,
+            &evidence,
+            resume,
+            "行政专员",
+            "示例科技"
+        )
+        .is_err());
+
+        // "HR" is explicitly exempted.
+        let hr_msg = "HR您好，我曾负责表单校验。";
+        assert!(
+            validate_greeting_evidence(hr_msg, &evidence, resume, "行政专员", "示例科技").is_ok()
+        );
+    }
+
+    #[test]
+    fn reply_fact_policy_enforces_utf16_20000_cap() {
+        let mut cfg = LlmConfig::default();
+        let overhead = utf16_len("\n\n") + utf16_len(REPLY_FACT_POLICY);
+        let exact_room = MAX_PROMPT_UTF16 - overhead;
+        cfg.system_prompt = "你".repeat(exact_room);
+        assert!(reply_request_config(&cfg).is_ok());
+
+        cfg.system_prompt.push('啊');
+        let err = reply_request_config(&cfg).unwrap_err().to_string();
+        assert!(err.contains("20,000 字"), "got: {err}");
+    }
+}

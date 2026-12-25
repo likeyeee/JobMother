@@ -1,0 +1,17 @@
+[package]
+name = "kura-cli"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "kura-cli"
+path = "src/main.rs"
+
+[dependencies]
+kura-types.workspace = true
+kura-storage.workspace = true
+kura-engine.workspace = true
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true

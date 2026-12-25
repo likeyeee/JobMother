@@ -1,0 +1,34 @@
+[package]
+name = "kura-ai"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+kura-types.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+hex.workspace = true
+url.workspace = true
+uuid.workspace = true
+unicode-normalization.workspace = true
+encoding_rs.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+lopdf.workspace = true
+async-trait.workspace = true
+flate2 = "1"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
