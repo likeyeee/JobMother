@@ -10,6 +10,8 @@
 *.lock
 resume.json
 desktop.yaml
+!tests/fixtures/resume.json
+!tests/fixtures/desktop.yaml
 
 # Secrets & environment
 .env

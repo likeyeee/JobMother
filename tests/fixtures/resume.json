@@ -1,0 +1,13 @@
+{
+  "source_name": "synthetic-resume.docx",
+  "text": "张三\n目标岗位：AI产品经理\n工作经历：2021-2025 某科技公司 负责企业知识库与RAG产品落地，推动检索准确率提升至92%。\n技能：Python、SQL、PRD、数据分析、Axure、LLM评估。",
+  "imported_at": "2026-12-01T10:00:00+08:00",
+  "profile": {
+    "summary": "4年AI与企业级SaaS产品经验，擅长RAG知识库与数据分析。",
+    "skills": ["Python", "SQL", "PRD", "数据分析", "Axure", "LLM评估"],
+    "experiences": ["主导企业知识库与RAG产品从0到1上线"],
+    "strengths": ["具备跨团队推进与数据驱动迭代能力"]
+  },
+  "profile_model": "deepseek-chat",
+  "analyzed_at": "2026-12-01T10:05:00+08:00"
+}

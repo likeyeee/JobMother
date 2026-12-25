@@ -1,0 +1,90 @@
+# Synthetic legacy desktop.yaml fixture matching deliver-desk schema prior to OpenKura migration.
+platform: boss
+platform_filters:
+  zhaopin:
+    学历要求: 本科
+  liepin:
+    薪资待遇: 10-20k
+state_dir: .boss-cli
+browser:
+  channel: chrome
+  cdp_url: null
+  headless: false
+  timeout_seconds: 20
+  login_timeout_seconds: 300
+search:
+  keywords:
+    - AI应用
+    - 产品经理
+  city: 上海
+  filters:
+    求职类型: 全职
+  max_jobs: 50
+  max_scrolls: 8
+match:
+  mode: precise
+  target_roles:
+    - 产品经理
+  title_any:
+    - AI
+    - 人工智能
+    - 大模型
+    - AIGC
+    - 智能体
+  legacy_title_reviewed: false
+  exclude:
+    - 外包
+  exclude_companies:
+    - 某外包公司
+  description_all:
+    - 双休
+  salary_min: 10000
+  salary_max: 25000
+  unknown_salary: skip
+  business:
+    enabled: true
+    include_any:
+      - SaaS
+    exclude:
+      - 金融中介
+message:
+  mode: ai
+  template: 您好，我对贵公司的{title}岗位很感兴趣，希望进一步了解。
+  instructions: 结合岗位描述突出真实项目经验。
+  job51_greeting: true
+  job58_greeting: false
+  yupao_send_resume: false
+run:
+  max_sends: 10
+  daily_limit: 20
+  action_delay:
+    - 0.6
+    - 1.4
+  job_delay:
+    - 8
+    - 16
+  cooldown_every: 5
+  cooldown_seconds:
+    - 30
+    - 60
+  max_errors: 3
+llm:
+  provider: deepseek
+  model: deepseek-v4-flash
+  max_tokens: 1024
+  system_prompt: 你以我的身份与招聘者交流，使用自然、礼貌、简洁的中文。只依据我提供的个人背景和对话事实回答，不编造工作经历、技能、薪资、联系方式或可面试时间；信息不足时向对方澄清或保留待我补充。只输出可以直接发送的回复正文，不附解释、分析、标题或引号。优先完整回答实际问题，长度随内容决定，不为凑字数重复，也不为缩短而遗漏要点。
+  temperature: 0.7
+  context_messages: 20
+auto_reply:
+  liepin_transport: hybrid
+  interval_seconds: 30
+  settle_seconds: 2
+schedule:
+  batches:
+    - id: morning_boss
+      start: "09:30"
+      end: "11:00"
+      platform: boss
+      quantity: 15
+      rest_minutes: 30
+selectors: {}
