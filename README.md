@@ -16,7 +16,7 @@ JobMother 帮助求职者在一个桌面应用里统一管理多个招聘平台�
 
 ### 1. 下载运行（Windows）
 
-前往 [Releases 页面](https://github.com/likeyeee/JobMother/releases/latest) 直接下载 [jobmother.exe](https://github.com/likeyeee/JobMother/releases/download/v0.1.0/jobmother.exe)，放到任意文件夹双击即可运行（需要 Windows 10/11，依赖系统内置 WebView2 运行时）。
+前往 [Releases 页面](https://github.com/likeyeee/JobMother/releases/latest) 直接下载最新版 [jobmother.exe](https://github.com/likeyeee/JobMother/releases/latest/download/jobmother.exe)，放到任意文件夹双击即可运行（需要 Windows 10/11，依赖系统内置 WebView2 运行时）。
 
 ### 2. 桌面端上手步骤
 

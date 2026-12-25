@@ -25,6 +25,10 @@ export function renderTitlebar(store) {
       </div>
       <div class="tb-drag-spacer" data-tauri-drag-region></div>
       <div class="tb-tools">
+        ${store.updateInfo?.hasUpdate ? `
+          <button type="button" class="tb-update-pill" data-open-update-modal title="发现新版本，点击查看并更新">
+            ${icon("download", 12)}<span>新版 v${esc(store.updateInfo.latestVersion)}</span>
+          </button>` : ""}
         <button type="button" class="tb-tool-btn ${store.privacyMasked ? "is-on" : ""}" data-toggle-privacy title="${store.privacyMasked ? "关闭隐私遮罩" : "开启隐私遮罩（隐藏账号/邮箱/联系方式）"}">
           ${icon(store.privacyMasked ? "eyeOff" : "eye", 14)}
         </button>
@@ -54,6 +58,7 @@ export function renderSidebar(store) {
             ${icon(item.icon, 16)}
             <span class="side-label">${esc(item.label)}</span>
             ${item.id === "accounts" && runningCount > 0 ? `<span class="side-badge ok">${runningCount}</span>` : ""}
+            ${item.id === "settings" && store.updateInfo?.hasUpdate ? `<span class="side-badge ok">新</span>` : ""}
           </button>`).join("")}
       </nav>
       <div class="side-foot">

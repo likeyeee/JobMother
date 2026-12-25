@@ -1,0 +1,87 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag & version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag '$tag'. Expected format like v0.1.1."
+          }
+          $ver = $tag.Substring(1)
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Sync version into Cargo.toml and tauri.conf.json
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          (Get-Content Cargo.toml -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$ver`"" |
+            Set-Content Cargo.toml -NoNewline
+          $confPath = "crates/kura-desktop/tauri.conf.json"
+          (Get-Content $confPath -Raw) -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`"" |
+            Set-Content $confPath -NoNewline
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release jobmother.exe
+        run: cargo build --release -p kura-desktop
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $exe = "target/release/jobmother.exe"
+          $sha = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          $notes = @"
+          ## 下载说明
+
+          - **jobmother.exe**：Windows 桌面工作台（下载后放到任意文件夹双击即可运行，数据保存在同级 ``./data`` 目录）
+
+          ## SHA-256
+
+          - ``jobmother.exe``: ``$sha``
+          "@
+          $exists = $true
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release upload $tag $exe --clobber
+            gh release edit $tag --title "JobMother $tag" --notes $notes
+          } else {
+            gh release create $tag $exe --target "${{ github.sha }}" --title "JobMother $tag" --notes $notes
+          }

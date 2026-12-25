@@ -101,6 +101,12 @@ export function createStore() {
     pickerHudText: "",
     pickerHudTone: "info",
     sessionImportModal: null,
+    updateInfo: null,
+    updateChecking: false,
+    updateError: "",
+    updateModalOpen: false,
+    updateApplying: false,
+    updateProgress: null,
 
     dirtyCards: new Set(),
     patchRaf: 0,

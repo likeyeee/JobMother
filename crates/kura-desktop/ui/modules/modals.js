@@ -238,6 +238,16 @@ export function renderSettingsPage(store) {
               <div class="compact-meta"><strong>节日氛围彩蛋</strong><span>随日历自动触发，失焦或高并发时自动休眠</span></div>
               ${renderRadioSeg({ cls: "holiday-seg", label: "节日氛围彩蛋", items: HOLIDAY_OPTIONS, active: store.holidayMode, dataAttr: "set-holiday" })}
             </div>
+            <div class="compact-row">
+              <div class="compact-meta">
+                <strong>软件版本与更新</strong>
+                <span>${esc(formatUpdateStatusText(store))}</span>
+              </div>
+              <div class="row-actions">
+                ${store.updateInfo?.hasUpdate ? `<button type="button" class="btn sm primary" data-open-update-modal>${icon("download", 13)} 更新至 v${esc(store.updateInfo.latestVersion)}</button>` : ""}
+                <button type="button" class="btn-outline-sm" data-check-update ${store.updateChecking ? "disabled" : ""}>${icon("reload", 13, store.updateChecking ? "spin" : "")}<span>${store.updateChecking ? "检查中…" : "检查更新"}</span></button>
+              </div>
+            </div>
             <div class="storage-block">
               <div class="path-line"><code>${esc(store.dataDir || "./data")}</code><span class="portable-pill">便携模式</span></div>
               <div class="storage-actions">
@@ -395,6 +405,54 @@ export function renderSessionImportModal(store) {
     foot: `
       <button type="button" class="btn sm" data-modal-close="sessionImport" ${busyDis}>取消</button>
       <button type="button" class="btn sm primary" data-session-import-submit ${!preview.valid || m.busy ? "disabled" : ""}>${m.busy ? "正在导入…" : "导入并创建账号"}</button>`,
+  });
+}
+
+function formatUpdateStatusText(store) {
+  if (store.updateChecking) return "正在连接 GitHub Releases 检查新版本…";
+  if (store.updateError) return `检查失败：${store.updateError}`;
+  const info = store.updateInfo;
+  if (!info) return "自动检测 GitHub Releases 新版本";
+  if (info.hasUpdate) return `当前 v${info.currentVersion} · 发现新版本 v${info.latestVersion}`;
+  return `当前 v${info.currentVersion} · 已是最新版本`;
+}
+
+export function formatBytesMb(bytes) {
+  const n = Number(bytes);
+  return Number.isFinite(n) && n > 0 ? `${(n / (1024 * 1024)).toFixed(1)} MB` : "";
+}
+
+export function renderUpdateModal(store) {
+  const info = store.updateInfo;
+  if (!store.updateModalOpen || !info) return "";
+  const prog = store.updateProgress;
+  const pct = prog?.total > 0 ? Math.min(100, Math.round((prog.downloaded / prog.total) * 100)) : 0;
+  const progText = prog?.phase === "verifying"
+    ? "正在校验 SHA-256 并替换新版程序…"
+    : prog
+      ? `正在下载… ${pct ? `${pct}%` : ""}${prog.downloaded ? `（${formatBytesMb(prog.downloaded)}${prog.total ? ` / ${formatBytesMb(prog.total)}` : ""}）` : ""}`
+      : "正在连接 GitHub 下载更新…";
+  const busyDis = store.updateApplying ? "disabled" : "";
+  const sizeLabel = info.assetSize ? ` · ${formatBytesMb(info.assetSize)}` : "";
+
+  return renderModalShell({
+    name: "update",
+    titleId: "upd-title",
+    modalClass: "update-modal",
+    title: `发现新版本 v${esc(info.latestVersion)}`,
+    subtitle: `当前版本 v${esc(info.currentVersion)} → 最新版本 v${esc(info.latestVersion)}${sizeLabel}`,
+    body: `
+      ${info.notes ? `<pre class="update-notes">${esc(info.notes)}</pre>` : ""}
+      ${store.updateApplying ? `
+        <div class="update-progress" data-update-progress>
+          <div class="update-progress-text" data-update-progress-text>${esc(progText)}</div>
+          <div class="update-progress-track"><div class="update-progress-bar" data-update-progress-bar style="width:${pct}%"></div></div>
+        </div>` : ""}
+      ${store.updateError ? `<p class="si-error" role="alert">${icon("alert", 13)} <span>${esc(store.updateError)}</span></p>` : ""}`,
+    foot: `
+      <button type="button" class="btn sm" data-modal-close="update" ${busyDis}>稍后提醒</button>
+      <button type="button" class="btn sm" data-open-release-page ${busyDis}>${icon("external", 13)} 打开发布页</button>
+      ${info.canSelfUpdate ? `<button type="button" class="btn sm primary" data-apply-update ${busyDis}>${icon("download", 13)} ${store.updateApplying ? "更新中…" : "一键更新并重启"}</button>` : ""}`,
   });
 }
 

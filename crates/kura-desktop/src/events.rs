@@ -102,6 +102,14 @@ pub fn emit_window_picker(app: &AppHandle, payload: Value) {
     emit_to_ui(app, "window_picker", payload);
 }
 
+pub fn emit_update_progress(app: &AppHandle, downloaded: u64, total: Option<u64>, phase: &str) {
+    emit_to_ui(
+        app,
+        "update_progress",
+        json!({ "downloaded": downloaded, "total": total, "phase": phase }),
+    );
+}
+
 /// Bridges `AccountManager`'s aggregated Tokio broadcast channel (`AccountEvent`)
 /// directly to the Tauri UI event stream (`kura:event`) with zero polling.
 pub fn spawn_account_event_bridge<T, F>(

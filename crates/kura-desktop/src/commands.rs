@@ -4,6 +4,7 @@ use crate::session_import::{
     parse_session_payload, BrowserSessionProvider, CdpSessionProvider, SessionSource,
 };
 use crate::theme;
+use crate::updater;
 use crate::webview_host::{is_valid_job_url, ViewportBounds, WebViewHost};
 use crate::window_picker::{read_clipboard_text, PickedWindowInfo, WindowPickerManager};
 use kura_engine::{AccountManager, KuraService};
@@ -781,4 +782,57 @@ pub async fn session_import_and_create(
         "source": session.source,
         "userAgentApplied": hydrated.user_agent_applied,
     }))
+}
+
+// ---------- GitHub Releases Self-Updater ----------
+
+#[tauri::command]
+pub async fn app_check_update() -> Result<Value, String> {
+    let info = updater::check_for_update().await?;
+    serde_json::to_value(info).map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn app_apply_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: Request<'_>,
+) -> Result<Value, String> {
+    let body = req_json(&req);
+    let open_only = get_bool(&body, &["openOnly", "open_only"]).unwrap_or(false);
+    let release_url = get_trimmed(&body, &["releaseUrl", "release_url"]);
+    if open_only {
+        updater::open_releases_page(release_url.as_deref())?;
+        return Ok(json!({ "ok": true, "mode": "browser" }));
+    }
+
+    if state.manager.is_any_busy_or_scheduled() {
+        return Err("请先停止正在运行的投递或定时任务，再执行更新。".into());
+    }
+
+    #[cfg(windows)]
+    {
+        let download_url = get_trimmed(&body, &["downloadUrl", "download_url"])
+            .ok_or_else(|| "缺少更新包下载地址".to_string())?;
+        let expected_sha = get_trimmed(&body, &["expectedSha256", "expected_sha256"]);
+        let staged_exe =
+            updater::download_and_stage_update(&app, &download_url, expected_sha.as_deref())
+                .await?;
+        state.manager.shutdown().await;
+        state.browser.destroy_all();
+        state.browser.spotlight_router().destroy();
+        updater::spawn_relaunch_after_exit(&staged_exe)?;
+
+        let exit_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            exit_app.exit(0);
+        });
+        Ok(json!({ "ok": true, "mode": "restarting" }))
+    }
+    #[cfg(not(windows))]
+    {
+        updater::open_releases_page(release_url.as_deref())?;
+        Ok(json!({ "ok": true, "mode": "browser" }))
+    }
 }

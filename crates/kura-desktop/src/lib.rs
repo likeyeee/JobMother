@@ -7,6 +7,7 @@ mod session_index;
 mod session_pick;
 mod spotlight_win;
 mod theme;
+mod updater;
 mod webview_host;
 mod window_picker;
 
@@ -139,6 +140,7 @@ pub fn run() {
         .try_init();
 
     let data_dir = kura_types::data_dir();
+    updater::cleanup_old_binary();
     let instance_lock = match SingleInstanceLock::acquire(&data_dir) {
         Ok(lock) => lock,
         Err(msg) => {
@@ -433,6 +435,8 @@ pub fn run() {
             commands::window_picker_cancel,
             commands::session_probe_picked,
             commands::session_import_and_create,
+            commands::app_check_update,
+            commands::app_apply_update,
             close_splashscreen,
         ])
         .run(tauri::generate_context!())

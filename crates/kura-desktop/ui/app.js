@@ -42,6 +42,7 @@ import { renderLogsPage } from "./modules/logs.js";
 import {
   buildAiSnapshot,
   formatBrowserName,
+  formatBytesMb,
   isAiDirty,
   isOllamaConfig,
   renderAddAccountModal,
@@ -53,6 +54,7 @@ import {
   renderSessionPreviewMarkup,
   renderSettingsPage,
   renderSettingsStatusMarkup,
+  renderUpdateModal,
 } from "./modules/modals.js";
 import { inspectSessionPayload } from "./modules/session_preview.js";
 
@@ -273,6 +275,7 @@ const MODAL_RESET = {
   sendConfirm: () => { store.sendConfirm = null; },
   historyDetail: () => { store.historyDetail = null; },
   sessionImport: () => { store.sessionImportModal = null; },
+  update: () => { if (!store.updateApplying) { store.updateModalOpen = false; store.updateError = ""; } },
   palette: () => { store.paletteOpen = false; },
 };
 
@@ -284,7 +287,8 @@ function closeModal(name) {
 
 const isBlockingOverlayOpen = () => Boolean(
   store.configDrawerAccountId || store.addAccountOpen || store.removeAccountId
-  || store.sendConfirm || store.historyDetail || store.sessionImportModal || store.paletteOpen,
+  || store.sendConfirm || store.historyDetail || store.sessionImportModal
+  || store.updateModalOpen || store.paletteOpen,
 );
 
 function clearPickerState() {
@@ -506,6 +510,7 @@ function buildCommands() {
   return [
     ...NAV_ITEMS.map((n) => ({ id: `v-${n.id}`, title: n.label, group: "导航", icon: n.icon, run: () => switchView(n.id) })),
     { id: "act-add", title: "添加平台账号", group: "操作", icon: "plus", run: () => { store.addAccountOpen = true; render(); } },
+    { id: "act-update", title: "检查软件更新", group: "操作", icon: "download", run: () => checkAppUpdate({ silent: false }) },
     { id: "act-privacy", title: store.privacyMasked ? "关闭隐私遮罩" : "开启隐私遮罩", group: "操作", icon: "eye", run: () => { applyPrivacy(!store.privacyMasked); render(); } },
     { id: "act-theme", title: "切换深浅色主题", group: "操作", icon: "sun", run: () => { applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"); render(); } },
     ...[...store.accounts.values()].map((a) => ({
@@ -645,6 +650,58 @@ async function runSessionImport(extraArgs, formatOkMsg, fallbackErr) {
   }
 }
 
+async function checkAppUpdate({ silent = false } = {}) {
+  if (store.updateChecking) return;
+  store.updateChecking = true;
+  if (!silent) store.updateError = "";
+  render();
+  try {
+    const info = await invoke("app_check_update");
+    store.updateInfo = info || null;
+    store.updateError = "";
+    if (info?.hasUpdate) {
+      if (silent) toast(`发现新版本 v${info.latestVersion}，点击顶栏即可更新`, "info");
+      else store.updateModalOpen = true;
+    } else if (!silent && info) {
+      toast(`当前已是最新版本（v${info.currentVersion}）`);
+    }
+  } catch (err) {
+    if (!silent) {
+      store.updateError = String(errMsg(err) || "无法连接 GitHub");
+      toast(`检查更新失败：${store.updateError}`, "error");
+    }
+  } finally {
+    store.updateChecking = false;
+    render();
+  }
+}
+
+async function applyAppUpdate({ openOnly = false } = {}) {
+  const info = store.updateInfo;
+  if (!info || store.updateApplying) return;
+  if (openOnly) {
+    return invoke("app_apply_update", { openOnly: true, releaseUrl: info.releaseUrl })
+      .catch((e) => toast(`打开页面失败：${errMsg(e)}`, "error"));
+  }
+  store.updateApplying = true;
+  store.updateError = "";
+  store.updateProgress = { downloaded: 0, total: info.assetSize || null, phase: "downloading" };
+  render();
+  try {
+    await invoke("app_apply_update", {
+      downloadUrl: info.downloadUrl,
+      expectedSha256: info.expectedSha256 || undefined,
+      releaseUrl: info.releaseUrl,
+    });
+    toast("更新完成，正在重启 JobMother…");
+  } catch (err) {
+    store.updateApplying = false;
+    store.updateProgress = null;
+    store.updateError = String(errMsg(err) || "更新失败");
+    render();
+  }
+}
+
 const VIEW_RENDERERS = {
   accounts: renderAccountsPage,
   presets: renderGlobalPresetPage,
@@ -669,6 +726,7 @@ function render() {
     renderRemoveAccountModal(store),
     renderSendConfirmModal(store),
     renderSessionImportModal(store),
+    renderUpdateModal(store),
     renderCommandPalette(buildCommands(), store),
     renderPickerHud(store),
   ].join("");
@@ -1167,6 +1225,10 @@ appEl.addEventListener("click", async (ev) => {
     return;
   }
   if (ds.openData !== undefined) { await invoke("open_data_dir").catch(() => {}); return toast("已打开 ./data 目录"); }
+  if (ds.openUpdateModal !== undefined && store.updateInfo) { store.updateError = ""; store.updateModalOpen = true; return render(); }
+  if (ds.checkUpdate !== undefined) return checkAppUpdate({ silent: false });
+  if (ds.applyUpdate !== undefined) return applyAppUpdate({ openOnly: false });
+  if (ds.openReleasePage !== undefined) return applyAppUpdate({ openOnly: true });
   if (ds.exportConfig !== undefined) { const p = await invoke("export_config_json").catch(() => null); if (p) toast(`已导出：${p}`); return; }
   if (ds.importConfig !== undefined) {
     const c = await invoke("import_config_json").catch(() => null);
@@ -1427,6 +1489,7 @@ window.addEventListener("keydown", (ev) => {
   if (ev.key !== "Escape") return;
   if (store.pickerActive) { clearPickerState(); invoke("window_picker_cancel").catch(() => {}); return render(); }
   for (const [open, name] of [
+    [store.updateModalOpen, "update"],
     [store.sessionImportModal, "sessionImport"],
     [store.paletteOpen, "palette"],
     [store.addAccountOpen, "addAccount"],
@@ -1493,6 +1556,20 @@ async function handleAppEvent(ev) {
     return;
   }
   if (ev.type === "window_focus") { store.windowFocused = Boolean(ev.payload?.focused); return syncHolidayState(); }
+  if (ev.type === "update_progress") {
+    const p = ev.payload || {};
+    store.updateProgress = { downloaded: Number(p.downloaded) || 0, total: Number(p.total) || null, phase: p.phase || "downloading" };
+    const bar = appEl.querySelector("[data-update-progress-bar]");
+    const txt = appEl.querySelector("[data-update-progress-text]");
+    if (bar && txt) {
+      const pct = store.updateProgress.total ? Math.min(100, Math.round((store.updateProgress.downloaded / store.updateProgress.total) * 100)) : 0;
+      bar.style.width = `${pct}%`;
+      txt.textContent = store.updateProgress.phase === "verifying"
+        ? "正在校验 SHA-256 并替换新版程序…"
+        : `正在下载… ${pct ? `${pct}%` : ""}（${formatBytesMb(store.updateProgress.downloaded)}${store.updateProgress.total ? ` / ${formatBytesMb(store.updateProgress.total)}` : ""}）`;
+    }
+    return;
+  }
   if (ev.type === "window_picker") {
     const p = ev.payload || {};
     if (p.phase === "hover") {
@@ -1581,6 +1658,7 @@ async function boot() {
   if (isTauri()) store.isMaximized = await windowAction("isMaximized").catch(() => false);
 
   await listenEvents(handleAppEvent);
+  if (isTauri()) setTimeout(() => checkAppUpdate({ silent: true }), 3000);
 
   setInterval(() => {
     if (store.activeView !== "accounts") return;
