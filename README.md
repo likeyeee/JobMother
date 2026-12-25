@@ -14,17 +14,9 @@ JobMother 帮助求职者在一个桌面应用里统一管理多个招聘平台�
 
 ## 怎么使用
 
-### 1. 从源码编译
+### 1. 下载运行（Windows）
 
-环境要求：Windows 10/11（系统内置 WebView2 运行时）、Rust 工具链（`cargo`）。
-
-```powershell
-# 编译桌面端（jobmother.exe）与命令行端（kura-cli.exe）
-cargo build --release -p kura-desktop -p kura-cli
-
-# 启动桌面工作台
-.\target\release\jobmother.exe
-```
+前往 [Releases 页面](https://github.com/likeyeee/JobMother/releases/latest) 直接下载 [jobmother.exe](https://github.com/likeyeee/JobMother/releases/download/v0.1.0/jobmother.exe)，放到任意文件夹双击即可运行（需要 Windows 10/11，依赖系统内置 WebView2 运行时）。
 
 ### 2. 桌面端上手步骤
 
@@ -42,18 +34,17 @@ cargo build --release -p kura-desktop -p kura-cli
    - 点击单个账号卡片上的启动按钮，或勾选多个账号批量启动后台投递。
    - 在「投递记录」「消息回复」「运行日志」中查看实时进展、回复招聘者消息，或导出 CSV 记录与诊断文件。
 
-### 3. 命令行使用（可选）
+### 3. 从源码编译与命令行使用（可选）
 
-如果习惯无界面运行，可直接使用 `kura-cli.exe`：
+如需自行编译（需 Rust 工具链）或使用无界面命令行版 `kura-cli.exe`：
 
 ```powershell
-# 生成默认配置文件
+# 编译桌面端与命令行端
+cargo build --release -p kura-desktop -p kura-cli
+
+# 命令行：生成配置 / 预览匹配职位 / 执行投递
 .\target\release\kura-cli.exe init -c config.yaml
-
-# 仅搜索并预览匹配职位（不投递）
 .\target\release\kura-cli.exe preview -c config.yaml
-
-# 执行投递
 .\target\release\kura-cli.exe run -c config.yaml --send
 ```
 
