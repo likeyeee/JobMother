@@ -15,6 +15,23 @@ export async function listenEvents(handler) {
   return fn("kura:event", (ev) => handler(ev.payload));
 }
 
+export async function listenNativeDragDrop(handler) {
+  const wv = window.__TAURI__?.webview?.getCurrentWebview?.();
+  if (!wv || typeof wv.onDragDropEvent !== "function") return () => {};
+  return wv.onDragDropEvent((ev) => {
+    const p = ev?.payload || {};
+    const phase = p.type === "enter" || p.type === "over" || p.type === "drop" || p.type === "leave" ? p.type : "";
+    if (!phase) return;
+    handler({
+      phase,
+      paths: Array.isArray(p.paths) ? p.paths : undefined,
+      x: Number(p.position?.x) || 0,
+      y: Number(p.position?.y) || 0,
+      scaleFactor: window.devicePixelRatio || 1,
+    });
+  });
+}
+
 const WIN_METHODS = { minimize: 1, toggleMaximize: 1, close: 1, isMaximized: 1 };
 
 export async function windowAction(cmd) {

@@ -17,13 +17,13 @@ import {
   summarizeAdvancedRules,
   summarizePlatformFilters,
 } from "./filters.js";
-
-const PROFILE_FIELDS = [
-  ["summary", "个人概况", 3],
-  ["skills", "核心技能（每行一项）", 4],
-  ["experiences", "代表经历与成果（每行一项）", 4],
-  ["strengths", "岗位优势（每行一项）", 3],
-];
+import {
+  MAX_PROFILE_ITEMS,
+  RESUME_ACCEPT_ATTR,
+  buildResumeDraft,
+  fileExtBadge,
+  isResumeDraftDirty,
+} from "./resume_core.js";
 
 const ADVANCED_TAG_ROWS = [
   ["target_roles", "目标同义词", "留空自动跟随职位关键词", "如：React 工程师"],
@@ -127,61 +127,224 @@ function renderScheduleTimeline(batches, overlaps) {
     </div>`;
 }
 
-function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, locked, accordions, customPaceOpen = false) {
+function renderPersonaSkeleton() {
+  return `
+    <div class="persona-skeleton" aria-busy="true" aria-label="正在提取人才画像">
+      <div class="ps-head-note">${icon("sparkles", 13, "spin")}<span>AI 正在深度解析简历并提取结构化人才画像…</span></div>
+      <div class="persona-card ps-card">
+        <div class="skel-bar w-24"></div>
+        <div class="skel-bar w-100"></div>
+        <div class="skel-bar w-82"></div>
+      </div>
+      <div class="persona-card ps-card">
+        <div class="skel-bar w-20"></div>
+        <div class="ps-chips">
+          <span class="skel-chip w-16"></span><span class="skel-chip w-20"></span><span class="skel-chip w-14"></span>
+          <span class="skel-chip w-24"></span><span class="skel-chip w-18"></span><span class="skel-chip w-16"></span>
+        </div>
+      </div>
+      <div class="persona-columns">
+        <div class="persona-card ps-card">
+          <div class="skel-bar w-28"></div>
+          <div class="skel-bar w-96"></div>
+          <div class="skel-bar w-88"></div>
+          <div class="skel-bar w-74"></div>
+        </div>
+        <div class="persona-card ps-card">
+          <div class="skel-bar w-24"></div>
+          <div class="skel-bar w-92"></div>
+          <div class="skel-bar w-80"></div>
+          <div class="skel-bar w-68"></div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderBulletCard({ title, hint, field, items, tone, scope, dis, locked }) {
+  const list = Array.isArray(items) ? items : [];
+  return `
+    <section class="persona-card persona-list-card tone-${tone}">
+      <header class="persona-card-head">
+        <div>
+          <h3>${title}</h3>
+          <span>${hint}</span>
+        </div>
+        <span class="persona-count num">${list.length} / ${MAX_PROFILE_ITEMS}</span>
+      </header>
+      <div class="persona-bullets">
+        ${list.length ? list.map((item, idx) => `
+          <div class="persona-bullet-row">
+            <span class="pb-rail" aria-hidden="true"></span>
+            <textarea rows="1" class="pb-editor" data-auto-grow data-resume-bullet-field="${field}" data-resume-bullet-idx="${idx}" data-scope="${scope}" aria-label="${title}第 ${idx + 1} 条" ${dis}>${esc(item)}</textarea>
+            ${locked ? "" : `<button type="button" class="pb-del" data-resume-bullet-remove="${field}" data-resume-bullet-idx="${idx}" data-scope="${scope}" data-tip="删除该条" data-tip-tone="danger" aria-label="删除该条">${icon("close", 12)}</button>`}
+          </div>`).join("") : `<p class="pb-empty">暂无条目，可点击下方按钮新增</p>`}
+      </div>
+      ${locked || list.length >= MAX_PROFILE_ITEMS ? "" : `
+        <button type="button" class="pb-add-btn" data-resume-bullet-add="${field}" data-scope="${scope}">
+          ${icon("plus", 13)}<span>新增一条</span>
+        </button>`}
+    </section>`;
+}
+
+function renderResumeView({ resume, resumeDraft, resumeUi, scope, locked }) {
+  const doc = resume?.document || null;
+  const draft = resumeDraft || buildResumeDraft(doc);
+  const ui = resumeUi || { rawExpanded: false, analyzing: false };
+  const dis = locked ? "disabled" : "";
+  const hasDoc = !!doc;
+  const charCount = (draft.text || "").length;
+  const hasProfile = !!draft.profile;
+  const showRaw = hasDoc ? !!ui.rawExpanded : (!!ui.rawExpanded || charCount > 0);
+  const badge = fileExtBadge(doc?.source_name || "");
+  const dropOverlay = `
+    <div class="resume-drop-overlay" aria-hidden="true">
+      <div class="resume-drop-content">
+        <span data-drop-icon>${icon("upload", 18)}</span>
+        <strong data-drop-title>松开鼠标立即导入并更新简历</strong>
+        <small data-drop-sub>支持 PDF / DOCX / MD / TXT（≤ 10 MB）</small>
+      </div>
+    </div>`;
+  const hiddenFileInput = `<input type="file" class="sr-file-input" accept="${RESUME_ACCEPT_ATTR}" data-resume-file-input data-scope="${scope}" tabindex="-1" aria-hidden="true" ${dis}>`;
+
+  const topCard = hasDoc
+    ? `
+      <section class="resume-banner resume-dropzone" data-resume-dropzone data-scope="${scope}" data-locked="${locked ? "1" : "0"}">
+        ${hiddenFileInput}
+        <div class="rf-main">
+          <span class="rf-badge tone-${badge.tone}">${badge.label}</span>
+          <div class="rf-ident">
+            <strong class="rf-name" data-tip-when="overflow">${esc(doc.source_name || "已上传简历")}</strong>
+            <div class="rf-meta">
+              <span class="num">${charCount.toLocaleString()} 字</span>
+              <span class="rf-sep" aria-hidden="true">·</span>
+              <span class="rf-status ${hasProfile ? "ok" : "warn"}">
+                <i class="rf-dot" aria-hidden="true"></i>${ui.analyzing ? "AI 提取画像中…" : hasProfile ? "已完成画像" : "待 AI 提取画像"}
+              </span>
+              ${doc.profile_model ? `<span class="rf-sep" aria-hidden="true">·</span><span class="rf-model">${esc(doc.profile_model)}</span>` : ""}
+            </div>
+          </div>
+        </div>
+        <div class="rf-actions">
+          <button type="button" class="btn-outline-sm" data-strat-resume="import" data-scope="${scope}" data-tip="选择或直接拖拽新文件覆盖当前简历" ${dis}>${icon("upload", 13)}<span>替换简历</span></button>
+          <button type="button" class="btn sm ${hasProfile ? "" : "primary"}" data-strat-resume="analyze" data-scope="${scope}" data-tip="由 AI 重新提取个人概况、技能与代表经历" ${dis || ui.analyzing ? "disabled" : ""}>${icon(ui.analyzing ? "reload" : "sparkles", 13, ui.analyzing ? "spin" : "")}<span>${ui.analyzing ? "提取中…" : (hasProfile ? "重新 AI 提取画像" : "AI 提取画像")}</span></button>
+          <button type="button" class="btn-ghost-sm ${showRaw ? "is-open" : ""}" data-toggle-resume-raw data-scope="${scope}" aria-expanded="${showRaw ? "true" : "false"}"><span>${showRaw ? "收起原文" : "查看/校对原文"}</span>${icon("chevronDown", 13)}</button>
+          <button type="button" class="icon-btn sm danger" data-strat-resume="clear" data-scope="${scope}" data-tip="移除当前简历与画像" data-tip-tone="danger" aria-label="移除当前简历" ${dis}>${icon("trash", 14)}</button>
+        </div>
+        ${dropOverlay}
+      </section>`
+    : `
+      <section class="resume-empty-drop resume-dropzone" data-resume-dropzone data-scope="${scope}" data-locked="${locked ? "1" : "0"}">
+        ${hiddenFileInput}
+        <div class="red-inner">
+          <span class="red-ico">${icon("upload", 20)}</span>
+          <div class="red-copy">
+            <strong>拖入 PDF / DOCX / MD / TXT 简历文件</strong>
+            <small>支持桌面直接拖拽到当前窗口任意位置，或点击选择本地文件（上限 10 MB）</small>
+          </div>
+          <div class="red-actions">
+            <button type="button" class="btn sm primary" data-strat-resume="import" data-scope="${scope}" ${dis}>${icon("upload", 13)} 选择简历文件</button>
+            <button type="button" class="btn-ghost-sm" data-toggle-resume-raw data-scope="${scope}" ${dis}>${showRaw ? "收起粘贴框" : "手动粘贴正文"}</button>
+          </div>
+        </div>
+        ${dropOverlay}
+      </section>`;
+
+  const rawDrawer = showRaw
+    ? `
+      <section class="resume-raw-drawer">
+        <div class="rrd-head">
+          <span class="rrd-label">${icon("file", 13)}<span>简历原文</span><em class="num">${charCount.toLocaleString()} / 60,000 字</em></span>
+          ${hasDoc ? `<button type="button" class="text-link-subtle" data-toggle-resume-raw data-scope="${scope}">收起原文</button>` : ""}
+        </div>
+        <textarea rows="10" maxlength="60000" class="rrd-textarea" data-strat-resume-text data-scope="${scope}" placeholder="在此粘贴或校对简历正文，修改后点击右上角「保存」统一落盘…" ${dis}>${esc(draft.text || "")}</textarea>
+      </section>`
+    : "";
+
+  let personaHtml = "";
+  if (ui.analyzing) {
+    personaHtml = renderPersonaSkeleton();
+  } else if (hasProfile) {
+    const p = draft.profile;
+    personaHtml = `
+      <div class="persona-section">
+        <section class="persona-card persona-summary-card">
+          <header class="persona-card-head">
+            <div>
+              <h3>个人概况</h3>
+              <span>点击文字即可无缝微调，作为 AI 匹配与定制招呼的核心名片</span>
+            </div>
+            <span class="persona-count num">${(p.summary || "").length} / 4,000</span>
+          </header>
+          <textarea rows="2" maxlength="4000" class="persona-summary-editor" data-auto-grow data-resume-summary data-scope="${scope}" placeholder="用 2-3 句话概括核心方向、年限与代表成果…" ${dis}>${esc(p.summary || "")}</textarea>
+        </section>
+
+        <section class="persona-card persona-skills-card">
+          <header class="persona-card-head">
+            <div>
+              <h3>核心技能</h3>
+              <span>输入后按回车、逗号或顿号快速添加胶囊，点击 × 剔除</span>
+            </div>
+            <span class="persona-count num">${p.skills.length} / ${MAX_PROFILE_ITEMS}</span>
+          </header>
+          <div class="skill-wall">
+            ${p.skills.map((skill, idx) => `
+              <span class="skill-chip">
+                <span>${esc(skill)}</span>
+                ${locked ? "" : `<button type="button" class="skill-chip-x" data-resume-skill-remove="${idx}" data-scope="${scope}" data-tip="移除技能" aria-label="移除 ${esc(skill)}">×</button>`}
+              </span>`).join("")}
+            ${locked || p.skills.length >= MAX_PROFILE_ITEMS ? "" : `
+              <input type="text" class="skill-add-input" data-resume-skill-input data-scope="${scope}" placeholder="+ 添加技能…" aria-label="添加核心技能">`}
+          </div>
+        </section>
+
+        <div class="persona-columns">
+          ${renderBulletCard({
+            title: "代表经历与成果",
+            hint: "点击条目直接内联微调，突出量化结果",
+            field: "experiences",
+            items: p.experiences,
+            tone: "accent",
+            scope,
+            dis,
+            locked,
+          })}
+          ${renderBulletCard({
+            title: "岗位优势",
+            hint: "提炼差异化亮点，帮助 AI 写出高回复率招呼",
+            field: "strengths",
+            items: p.strengths,
+            tone: "ok",
+            scope,
+            dis,
+            locked,
+          })}
+        </div>
+      </div>`;
+  } else if (hasDoc || charCount > 0) {
+    personaHtml = `
+      <section class="persona-empty">
+        <div class="pe-copy">
+          <strong>尚未生成结构化人才画像</strong>
+          <p>提取后将以可视化名片、技能胶囊与要点列表展示，并用于岗位精准匹配与 AI 定制招呼。</p>
+        </div>
+        <div class="pe-actions">
+          <button type="button" class="btn sm primary" data-strat-resume="analyze" data-scope="${scope}" ${dis}>${icon("sparkles", 13)} 立即 AI 提取画像</button>
+          <button type="button" class="btn-ghost-sm" data-resume-init-profile data-scope="${scope}" ${dis}>手动填写画像</button>
+        </div>
+      </section>`;
+  }
+
+  return `<div class="resume-workspace" data-resume-workspace="${scope}">${topCard}${rawDrawer}${personaHtml}</div>`;
+}
+
+function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, locked, accordions, customPaceOpen = false, resumeDraft = null, resumeUi = null) {
   const platform = cfg.platform || "boss";
   const pm = PLATFORM_MAP[platform] || PLATFORM_MAP.boss;
   const isAccount = scope === "account";
   const dis = locked ? "disabled" : "";
-  const doc = resume?.document;
 
   if (subTab === "resume") {
-    const p = doc?.profile || {};
-    return `
-      <div class="flush-section">
-        <div class="flush-section-head">
-          <div>
-            <h2>个人简历（${isAccount ? "独立或回退全局" : "全局默认"}）</h2>
-            <p class="setting-hint">${doc ? `${esc(doc.source_name || "简历")} · ${(doc.text || "").length.toLocaleString()} 字 · ${doc.profile ? "已完成画像分析" : "待 AI 分析"} · 可直接拖入新文件替换` : "支持拖入或点击导入 PDF / DOCX / TXT，用于 AI 定制招呼"}</p>
-          </div>
-          <div class="row-actions">
-            <button type="button" class="btn sm" data-strat-resume="import" data-scope="${scope}" ${dis}>${icon("upload", 14)} 导入简历</button>
-            ${doc ? `<button type="button" class="btn sm danger" data-strat-resume="clear" data-scope="${scope}" ${dis}>${icon("trash", 13)} 移除</button>` : ""}
-          </div>
-        </div>
-        <label class="field">
-          <span>简历正文（上限 60,000 字）</span>
-          <div class="resume-dropzone" data-resume-dropzone data-scope="${scope}" data-locked="${locked ? "1" : "0"}">
-            <textarea rows="8" maxlength="60000" data-strat-resume-text data-scope="${scope}" placeholder="粘贴简历正文，或直接将 PDF / DOCX / TXT 简历文件拖入此处…" ${dis}>${esc(doc?.text || "")}</textarea>
-            <div class="resume-drop-overlay" aria-hidden="true">
-              <div class="resume-drop-content">
-                <span data-drop-icon>${icon("upload", 20)}</span>
-                <strong data-drop-title>松开导入简历文件</strong>
-                <small data-drop-sub>PDF / DOCX / TXT</small>
-              </div>
-            </div>
-          </div>
-        </label>
-        <div class="row-actions end">
-          <button type="button" class="btn sm" data-strat-resume="saveText" data-scope="${scope}" ${dis}>${icon("save", 13)} 保存正文</button>
-          <button type="button" class="btn sm primary" data-strat-resume="analyze" data-scope="${scope}" ${dis}>${icon("sparkles", 13)} AI 分析简历</button>
-        </div>
-      </div>
-      <div class="flush-section">
-        <div class="flush-section-head">
-          <div>
-            <h2>简历特征画像</h2>
-            <p class="setting-hint">用于精准匹配与 AI 招呼语生成，可手动微调</p>
-          </div>
-          <button type="button" class="btn sm primary" data-strat-resume="saveProfile" data-scope="${scope}" ${dis || !doc ? "disabled" : ""}>${icon("save", 13)} 保存 4 项画像</button>
-        </div>
-        <div class="form-grid-2">
-          ${PROFILE_FIELDS.map(([k, label, rows]) => `
-            <label class="field">
-              <span>${label}</span>
-              <textarea rows="${rows}" data-strat-profile="${k}" data-scope="${scope}" ${dis || !doc ? "disabled" : ""}>${esc(Array.isArray(p[k]) ? p[k].join("\n") : (p[k] || ""))}</textarea>
-            </label>`).join("")}
-        </div>
-      </div>`;
+    return renderResumeView({ resume, resumeDraft, resumeUi, scope, locked });
   }
 
   if (subTab === "schedule") {
@@ -388,10 +551,23 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
     </div>`;
 }
 
+export function renderPresetSaveStatus(store) {
+  const resumeDirty = isResumeDraftDirty(store.resumeDrafts?.global, store.globalResume?.document);
+  const configDirty = !!(store.globalPreset && store.globalPresetDraft
+    && JSON.stringify(store.globalPresetDraft) !== JSON.stringify(store.globalPreset));
+  if (resumeDirty || configDirty) return `<span class="save-flash dirty"><i class="dirty-dot" aria-hidden="true"></i>未保存更改</span>`;
+  if (store.presetSaveFlash === "saved") return `<span class="save-flash ok">${icon("check", 12)} 已保存</span>`;
+  return "";
+}
+
 export function renderGlobalPresetPage(store) {
   const cfg = store.globalPresetDraft || store.globalPreset;
   if (!cfg) return `<div class="preset-page"><div class="preset-content"><div class="empty-state"><p>正在加载全局策略模板…</p></div></div></div>`;
   const sub = store.presetSubTab || "filters";
+  const resumeDirty = isResumeDraftDirty(store.resumeDrafts?.global, store.globalResume?.document);
+  const configDirty = !!(store.globalPreset && store.globalPresetDraft
+    && JSON.stringify(store.globalPresetDraft) !== JSON.stringify(store.globalPreset));
+  const anyDirty = resumeDirty || configDirty;
   return `
     <div class="preset-page">
       <header class="preset-header">
@@ -402,12 +578,25 @@ export function renderGlobalPresetPage(store) {
           </div>
           <div class="preset-header-actions">
             ${renderSubTabs(sub, "preset-sub", [["filters", "筛选与招呼"], ["resume", "默认简历"], ["schedule", "默认排程"]])}
-            <button type="button" class="btn primary sm" data-save-global-preset>${icon("save", 14)} 保存全局模板</button>
+            <span class="settings-status-slot" data-preset-save-status>${renderPresetSaveStatus(store)}</span>
+            <button type="button" class="btn primary sm ${anyDirty ? "is-dirty-pulse" : ""}" data-save-global-preset>${icon("save", 14)} 保存全局模板</button>
           </div>
         </div>
       </header>
       <div class="preset-content">
-        ${renderStrategyBody(cfg, store.globalResume, [], store.regions, "global", sub, false, store.presetAccordions, !!store.paceCustomMode?.global)}
+        ${renderStrategyBody(
+          cfg,
+          store.globalResume,
+          [],
+          store.regions,
+          "global",
+          sub,
+          false,
+          store.presetAccordions,
+          !!store.paceCustomMode?.global,
+          store.resumeDrafts?.global,
+          store.resumeUi?.global,
+        )}
       </div>
     </div>`;
 }
@@ -421,6 +610,8 @@ export function renderAccountConfigDrawer(store) {
   const sub = store.configDrawerTab || "filters";
   const ovKeys = store.configDrawerOverrideKeys || [];
   const locked = !!(card.active && !card.paused);
+  const acctResume = store.configDrawerSnapshot?.resume || store.globalResume;
+  const acctResumeDirty = isResumeDraftDirty(store.resumeDrafts?.account, acctResume?.document);
 
   return `
     <div class="drawer-backdrop" data-close-config-drawer>
@@ -441,10 +632,22 @@ export function renderAccountConfigDrawer(store) {
           ${ovKeys.length ? `<button type="button" class="link-btn" data-reset-all-overrides="${esc(id)}" ${locked ? "disabled" : ""}>全部恢复跟随全局</button>` : ""}
         </div>
         <div class="drawer-body drawer-body--flush">
-          ${renderStrategyBody(cfg, store.configDrawerSnapshot?.resume || store.globalResume, ovKeys, store.regions, "account", sub, locked, store.drawerAccordions, !!store.paceCustomMode?.account)}
+          ${renderStrategyBody(
+            cfg,
+            acctResume,
+            ovKeys,
+            store.regions,
+            "account",
+            sub,
+            locked,
+            store.drawerAccordions,
+            !!store.paceCustomMode?.account,
+            store.resumeDrafts?.account,
+            store.resumeUi?.account,
+          )}
         </div>
         <div class="drawer-foot">
-          <span class="badge ${statusTone(locked ? "warn" : "ok")}">${locked ? "只读（运行中）" : statusLabel("ok")}</span>
+          <span class="badge ${statusTone(locked ? "warn" : acctResumeDirty ? "info" : "ok")}">${locked ? "只读（运行中）" : acctResumeDirty ? "简历有未保存修改" : statusLabel("ok")}</span>
           <div class="row-actions">
             <button type="button" class="btn sm" data-close-config-drawer>关闭</button>
             <button type="button" class="btn sm primary" data-save-account-config ${locked ? "disabled" : ""}>${icon("save", 13)} 保存独立配置</button>

@@ -1196,6 +1196,59 @@ impl KuraService {
                 }
                 serde_json::to_value(snap).map_err(|e| KuraError::Storage(e.to_string()))
             }
+            "importBytes" => {
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| KuraError::Config("缺少简历文件名".into()))?;
+                let raw_b64 = params
+                    .get("dataBase64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| KuraError::Config("缺少简历文件内容".into()))?;
+                let bytes = kura_ai::decode_base64_strict(raw_b64)
+                    .map_err(|e| KuraError::Config(e.to_string()))?;
+                let snap = self
+                    .resume
+                    .lock()
+                    .unwrap()
+                    .import_bytes(name, &bytes)
+                    .map_err(|e| KuraError::Config(e.to_string()))?;
+                if let Some(rev) = snap
+                    .document
+                    .as_ref()
+                    .and_then(|d| d.get("revision"))
+                    .and_then(Value::as_str)
+                {
+                    self.events.resume_updated(rev);
+                }
+                serde_json::to_value(snap).map_err(|e| KuraError::Storage(e.to_string()))
+            }
+            "saveAll" => {
+                let text = params.get("text").and_then(Value::as_str);
+                let profile = match params.get("profile") {
+                    Some(v) if !v.is_null() => Some(
+                        serde_json::from_value::<AiResumeProfile>(v.clone())
+                            .map_err(|e| KuraError::Config(format!("简历特点格式无效: {e}")))?,
+                    ),
+                    _ => None,
+                };
+                let snap = self
+                    .resume
+                    .lock()
+                    .unwrap()
+                    .save_all(text, profile)
+                    .map_err(|e| KuraError::Config(e.to_string()))?;
+                if let Some(rev) = snap
+                    .document
+                    .as_ref()
+                    .and_then(|d| d.get("revision"))
+                    .and_then(Value::as_str)
+                {
+                    self.events.resume_updated(rev);
+                }
+                serde_json::to_value(snap).map_err(|e| KuraError::Storage(e.to_string()))
+            }
             "saveText" => {
                 let text = params.get("text").and_then(Value::as_str).unwrap_or("");
                 let snap = self

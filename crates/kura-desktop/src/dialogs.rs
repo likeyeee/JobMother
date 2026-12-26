@@ -20,9 +20,9 @@ async fn pick_file_dialog(
     rx.await.ok().flatten()
 }
 
-/// Native file open dialog restricted to resume formats (`.pdf`, `.docx`, `.txt`).
+/// Native file open dialog restricted to resume formats (`.pdf`, `.docx`, `.md`, `.txt`).
 pub async fn pick_resume_file(app: &AppHandle) -> Option<PathBuf> {
-    pick_file_dialog(app, "上传简历", "简历文件", &["pdf", "docx", "txt"]).await
+    pick_file_dialog(app, "上传简历", "简历文件", &["pdf", "docx", "md", "txt"]).await
 }
 
 /// Native file open dialog for JSON configuration import.

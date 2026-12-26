@@ -78,35 +78,100 @@ pub fn clean_text(text: &str) -> Result<String, ResumeError> {
     Ok(result)
 }
 
-/// Extract text from a `.pdf`, `.docx`, or `.txt` file up to 10 MiB and 60,000 characters.
+/// Extract text from a `.pdf`, `.docx`, `.md`, or `.txt` file up to 10 MiB and 60,000 characters.
 pub fn extract_resume(path: &Path) -> Result<String, ResumeError> {
-    let ext = path
-        .extension()
+    let source_name = path
+        .file_name()
         .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if !matches!(ext.as_str(), "pdf" | "docx" | "txt") {
-        return Err(ResumeError::new(
-            "支持 PDF、DOCX 和 TXT；旧版 DOC 请另存为 DOCX",
-        ));
-    }
     let meta = std::fs::metadata(path)
         .map_err(|_| ResumeError::new("请选择不超过 10 MB 的简历文件"))?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES as u64 {
         return Err(ResumeError::new("请选择不超过 10 MB 的简历文件"));
     }
     let data = std::fs::read(path)
-        .map_err(|_| ResumeError::new("无法解析简历，请确认文件完整，或另存为 PDF、DOCX、TXT"))?;
+        .map_err(|_| ResumeError::new("无法解析简历，请确认文件完整，或另存为 PDF、DOCX、MD、TXT"))?;
+    extract_resume_bytes(source_name, &data)
+}
+
+/// Extract text from raw in-memory bytes for `.pdf`, `.docx`, `.md`, or `.txt`.
+pub fn extract_resume_bytes(source_name: &str, data: &[u8]) -> Result<String, ResumeError> {
+    let ext = Path::new(source_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "pdf" | "docx" | "md" | "txt") {
+        return Err(ResumeError::new(
+            "支持 PDF、DOCX、MD 和 TXT；旧版 DOC 请另存为 DOCX",
+        ));
+    }
+    if data.is_empty() {
+        return Err(ResumeError::new(
+            "未提取到简历正文；扫描件请先转成文字，或直接粘贴正文",
+        ));
+    }
     if data.len() > MAX_FILE_BYTES {
         return Err(ResumeError::new("简历文件超过 10 MB"));
     }
     let raw = match ext.as_str() {
-        "pdf" => extract_pdf(&data)?,
-        "docx" => extract_docx(&data)?,
-        "txt" => extract_txt(&data)?,
+        "pdf" => extract_pdf(data)?,
+        "docx" => extract_docx(data)?,
+        "md" | "txt" => extract_txt(data)?,
         _ => unreachable!(),
     };
     clean_text(&raw)
+}
+
+/// Strict, bounded standard Base64 decoder (zero external crate) capped at `MAX_FILE_BYTES`.
+pub fn decode_base64_strict(raw: &str) -> Result<Vec<u8>, ResumeError> {
+    let max_encoded = (MAX_FILE_BYTES / 3 + 2) * 4;
+    let bytes: Vec<u8> = raw
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() || bytes.len() > max_encoded || bytes.len() % 4 != 0 {
+        return Err(ResumeError::new("上传的简历数据格式无效或超过 10 MB"));
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let val = |c: u8| -> Result<u8, ResumeError> {
+        match c {
+            b'A'..=b'Z' => Ok(c - b'A'),
+            b'a'..=b'z' => Ok(c - b'a' + 26),
+            b'0'..=b'9' => Ok(c - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(ResumeError::new("上传的简历数据格式无效")),
+        }
+    };
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(ResumeError::new("上传的简历数据格式无效"));
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err(ResumeError::new("上传的简历数据格式无效"));
+            }
+            let c = val(chunk[2])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+        if out.len() > MAX_FILE_BYTES {
+            return Err(ResumeError::new("简历文件超过 10 MB"));
+        }
+    }
+    Ok(out)
 }
 
 /// Decode TXT supporting UTF-16 LE/BE BOM, UTF-8 (with optional BOM), and GB18030 fallback.
@@ -190,29 +255,34 @@ pub fn extract_pdf(data: &[u8]) -> Result<String, ResumeError> {
                         return Err(ResumeError::new(PDF_COMPLEXITY_ERROR));
                     }
                 }
-                let decoded_len = if let Ok(filter_obj) = stream.dict.get(b"Filter") {
-                    match filter_obj.as_name() {
-                        Ok(b"FlateDecode") | Ok(b"Fl") => {
-                            let mut decoder = flate2::read::ZlibDecoder::new(stream.content.as_slice());
-                            let mut limited = Vec::new();
-                            let cap = (MAX_PDF_STREAM_BYTES as u64) + 1;
-                            if decoder
-                                .by_ref()
-                                .take(cap)
-                                .read_to_end(&mut limited)
-                                .is_err()
-                            {
-                                return Err(ResumeError::new(PDF_COMPLEXITY_ERROR));
-                            }
-                            if limited.len() > MAX_PDF_STREAM_BYTES {
-                                return Err(ResumeError::new(PDF_COMPLEXITY_ERROR));
-                            }
-                            limited.len()
-                        }
-                        _ => match stream.decompressed_content() {
-                            Ok(bytes) => bytes.len(),
-                            Err(_) => return Err(ResumeError::new(PDF_COMPLEXITY_ERROR)),
-                        },
+                let single_filter_name = stream.dict.get(b"Filter").ok().and_then(|obj| {
+                    obj.as_name().ok().or_else(|| {
+                        obj.as_array()
+                            .ok()
+                            .filter(|arr| arr.len() == 1)
+                            .and_then(|arr| arr[0].as_name().ok())
+                    })
+                });
+                let decoded_len = if let Some(b"FlateDecode" | b"Fl") = single_filter_name {
+                    let mut decoder = flate2::read::ZlibDecoder::new(stream.content.as_slice());
+                    let mut limited = Vec::new();
+                    let cap = (MAX_PDF_STREAM_BYTES as u64) + 1;
+                    if decoder
+                        .by_ref()
+                        .take(cap)
+                        .read_to_end(&mut limited)
+                        .is_err()
+                    {
+                        return Err(ResumeError::new(PDF_COMPLEXITY_ERROR));
+                    }
+                    if limited.len() > MAX_PDF_STREAM_BYTES {
+                        return Err(ResumeError::new(PDF_COMPLEXITY_ERROR));
+                    }
+                    limited.len()
+                } else if stream.dict.has(b"Filter") {
+                    match stream.decompressed_content() {
+                        Ok(bytes) => bytes.len(),
+                        Err(_) => return Err(ResumeError::new(PDF_COMPLEXITY_ERROR)),
                     }
                 } else {
                     stream.content.len()
@@ -845,6 +915,29 @@ impl ResumeStore {
             .chars()
             .take(255)
             .collect::<String>();
+        self.finish_import(source_name, text)
+    }
+
+    pub fn import_bytes(
+        &mut self,
+        source_name: &str,
+        data: &[u8],
+    ) -> Result<ResumeSnapshot, ResumeError> {
+        let base = Path::new(source_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("resume.txt");
+        let text = extract_resume_bytes(base, data)?;
+        let clean_name = base.chars().take(255).collect::<String>();
+        self.finish_import(clean_name, text)
+    }
+
+    fn finish_import(
+        &mut self,
+        source_name: String,
+        text: String,
+    ) -> Result<ResumeSnapshot, ResumeError> {
         let doc = ResumeDocument {
             source_name,
             text,
@@ -857,6 +950,53 @@ impl ResumeStore {
         self.state = ResumeState {
             status: "ready".to_string(),
             note: "简历已导入，可检查正文后分析".to_string(),
+        };
+        Ok(self.snapshot())
+    }
+
+    /// Atomically persist edits to raw resume text and/or structured 4-field profile in one write.
+    pub fn save_all(
+        &mut self,
+        raw_text: Option<&str>,
+        profile: Option<ResumeProfile>,
+    ) -> Result<ResumeSnapshot, ResumeError> {
+        let next_text = match raw_text {
+            Some(raw) => Some(clean_text(raw)?),
+            None => None,
+        };
+        let next_profile = match profile {
+            Some(p) => Some(p.validate_and_normalize()?),
+            None => None,
+        };
+
+        let mut doc = match (&self.document, next_text) {
+            (Some(existing), Some(text)) => {
+                let mut updated = existing.clone();
+                if updated.text != text {
+                    updated.text = text;
+                    updated.imported_at = now_rfc3339();
+                }
+                updated
+            }
+            (Some(existing), None) => existing.clone(),
+            (None, Some(text)) => ResumeDocument {
+                source_name: "粘贴的简历".to_string(),
+                text,
+                imported_at: now_rfc3339(),
+                profile: None,
+                profile_model: String::new(),
+                analyzed_at: String::new(),
+            },
+            (None, None) => return Err(ResumeError::new("请先导入或粘贴简历正文")),
+        };
+
+        if let Some(p) = next_profile {
+            doc.profile = Some(p);
+        }
+        self.persist(doc)?;
+        self.state = ResumeState {
+            status: "ready".to_string(),
+            note: "简历与特征画像已保存".to_string(),
         };
         Ok(self.snapshot())
     }
@@ -1193,6 +1333,89 @@ mod tests {
             reloaded.document.as_ref().unwrap().revision(),
             store.document.as_ref().unwrap().revision()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supports_markdown_import_bytes_pdf_array_filter_and_atomic_save_all() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use lopdf::{dictionary, Stream};
+
+        // 1. Markdown (.md) import via raw bytes & strict base64 round-trip
+        let md_src = "# 陈嘉树\n- AI 应用开发工程师\n- 熟练掌握 Rust / TypeScript / LLM Agent";
+        let extracted = extract_resume_bytes("陈嘉树_简历.md", md_src.as_bytes()).unwrap();
+        assert!(extracted.contains("陈嘉树"));
+        assert!(extracted.contains("LLM Agent"));
+
+        // Reject unsupported extensions cleanly
+        let bad_ext = extract_resume_bytes("resume.doc", b"hello").unwrap_err().to_string();
+        assert!(bad_ext.contains("MD"), "got: {bad_ext}");
+
+        // 2. Base64 strict decoder handles valid payloads and rejects malformed input
+        assert_eq!(decode_base64_strict("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64_strict("aGVs\r\nbG8h").unwrap(), b"hello!");
+        assert!(decode_base64_strict("not-base64!!!").is_err());
+
+        // 3. PDF with single-element Array /Filter [/FlateDecode] extracts cleanly
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"BT /F1 12 Tf 72 720 Td (Rust AI Engineer Resume) Tj ET")
+            .unwrap();
+        let stream_id = doc.add_object(Stream::new(
+            dictionary! { "Filter" => vec![Object::Name(b"FlateDecode".to_vec())] },
+            enc.finish().unwrap(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => stream_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat_id);
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("kura-resume-all-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = ResumeStore::load(&dir);
+        let snap = store.import_bytes("陈嘉树_AI应用开发.pdf", &pdf_bytes).unwrap();
+        assert_eq!(snap.document.as_ref().unwrap()["source_name"], "陈嘉树_AI应用开发.pdf");
+        assert!(store.document.as_ref().unwrap().text.contains("Rust AI Engineer Resume"));
+
+        // 4. Atomic save_all persists edited text + structured 4-field persona together without wiping profile
+        let profile = ResumeProfile {
+            summary: "4年 AI 应用与全栈开发经验".to_string(),
+            skills: vec!["Rust".to_string(), "TypeScript".to_string(), "RAG".to_string()],
+            experiences: vec!["主导企业级 Agent 编排平台".to_string()],
+            strengths: vec!["擅长高并发工程落地".to_string()],
+        };
+        store
+            .save_all(Some("Rust AI Engineer Resume (updated)"), Some(profile.clone()))
+            .unwrap();
+        let reloaded = ResumeStore::load(&dir);
+        let saved_doc = reloaded.document.unwrap();
+        assert_eq!(saved_doc.text, "Rust AI Engineer Resume (updated)");
+        assert_eq!(saved_doc.profile.unwrap(), profile);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

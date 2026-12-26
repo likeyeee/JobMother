@@ -511,11 +511,12 @@ pub async fn account_resume_action(
     let mut body = req_json(&req);
     let acct = require_account_id(&body)?;
     let svc = state.manager.account_service(&acct).map_err(err_str)?;
-    if get_str(&body, &["action"]).unwrap_or("status") == "import" {
+    let action = get_str(&body, &["action"]).unwrap_or("status");
+    if matches!(action, "import" | "importBytes") {
         if is_service_running(&svc) {
             return Err("请先停止该账号当前任务、定时挂机和自动回复，再处理简历".into());
         }
-        if !fill_resume_path_if_needed(&app, &mut body).await {
+        if action == "import" && !fill_resume_path_if_needed(&app, &mut body).await {
             return Ok(Value::Null);
         }
     }

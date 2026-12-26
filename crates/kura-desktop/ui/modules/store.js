@@ -56,6 +56,12 @@ export function createStore() {
     globalPreset: null,
     globalPresetDraft: null,
     globalResume: { document: null, state: {} },
+    resumeDrafts: { global: null, account: null },
+    resumeUi: {
+      global: { rawExpanded: false, analyzing: false },
+      account: { rawExpanded: false, analyzing: false },
+    },
+    presetSaveFlash: "",
     presetSubTab: "filters",
     presetAccordions: { platform: false, advanced: false },
     paceCustomMode: { global: false, account: false },

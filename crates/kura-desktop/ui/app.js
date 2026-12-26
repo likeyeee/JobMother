@@ -7,7 +7,7 @@ import {
   parseLeadingZeroSafeInt,
   renderTemplatePreview,
 } from "./modules/constants.js";
-import { invoke, isTauri, listenEvents, windowAction } from "./modules/api.js";
+import { invoke, isTauri, listenEvents, listenNativeDragDrop, windowAction } from "./modules/api.js";
 import { icon } from "./modules/icons.js";
 import { paceTierPreset } from "./modules/pace.js";
 import {
@@ -37,7 +37,22 @@ import { NAV_ITEMS, renderSidebar, renderTitlebar } from "./modules/shell.js";
 import { patchAccountCard, renderAccountsPage } from "./modules/accounts.js";
 import { hideGlobalTooltip, initGlobalTooltip } from "./modules/tooltip.js";
 import { renderPreviewDrawer } from "./modules/preview_drawer.js";
-import { renderAccountConfigDrawer, renderGlobalPresetPage } from "./modules/strategy.js";
+import { renderAccountConfigDrawer, renderGlobalPresetPage, renderPresetSaveStatus } from "./modules/strategy.js";
+import {
+  MAX_PROFILE_ITEMS,
+  MAX_RESUME_FILE_BYTES,
+  RESUME_EXT_RE,
+  appendSkills,
+  buildResumeDraft,
+  classifyDropPaths,
+  fileBaseName,
+  isDuplicateDrop,
+  isResumeDraftDirty,
+  makeDropStamp,
+  pickSupportedResumePath,
+  removeListItem,
+  validateResumeSavePayload,
+} from "./modules/resume_core.js";
 import { filterDeliveries, renderHistoryDetailModal, renderHistoryPage } from "./modules/history.js";
 import { renderRepliesPage } from "./modules/replies.js";
 import { renderLogsPage } from "./modules/logs.js";
@@ -71,6 +86,8 @@ let previewObserver = null;
 let lastPreviewKey = "";
 let settingsFlashTimer = 0;
 let draggedPaths = [];
+let lastResumeDrop = null;
+let presetSaveFlashTimer = 0;
 let holidaySyncToken = 0;
 
 const errMsg = (e) => e?.message || e;
@@ -120,21 +137,68 @@ async function syncHolidayState({ forceRender = false } = {}) {
   return next;
 }
 
-const RESUME_EXT_RE = /\.(pdf|docx|txt)$/i;
-const fileBaseName = (p) => String(p || "").split(/[\\/]/).pop() || "简历";
-const pickSupportedResumePath = (paths) =>
-  (Array.isArray(paths) ? paths.find((p) => RESUME_EXT_RE.test(String(p || ""))) : "") || "";
+function autoGrow(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.max(el.scrollHeight, 22)}px`;
+}
 
-function findActiveDropzone(clientX, clientY) {
-  const all = [...appEl.querySelectorAll("[data-resume-dropzone]")];
-  const ordered = [
-    ...all.filter((el) => el.closest(".config-drawer")),
-    ...all.filter((el) => !el.closest(".config-drawer")),
-  ];
-  return ordered.find((el) => {
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom;
-  }) || null;
+function fitAutoGrowTextareas(root = appEl) {
+  for (const ta of root.querySelectorAll("textarea[data-auto-grow]")) autoGrow(ta);
+}
+
+function getResumeSnapshotByScope(scope) {
+  return scope === "account"
+    ? (store.configDrawerSnapshot?.resume || store.globalResume)
+    : store.globalResume;
+}
+
+function ensureResumeDraft(scope) {
+  if (!store.resumeDrafts[scope]) {
+    store.resumeDrafts[scope] = buildResumeDraft(getResumeSnapshotByScope(scope)?.document || null);
+  }
+  return store.resumeDrafts[scope];
+}
+
+function syncResumeDraft(scope, snap, { collapseRaw = false } = {}) {
+  if (scope === "global") store.globalResume = snap || store.globalResume;
+  else if (store.configDrawerSnapshot) store.configDrawerSnapshot.resume = snap || store.configDrawerSnapshot.resume;
+  store.resumeDrafts[scope] = buildResumeDraft(snap?.document || null);
+  if (collapseRaw && store.resumeUi[scope]) store.resumeUi[scope].rawExpanded = false;
+}
+
+function syncPresetSaveUi() {
+  if (store.activeView === "presets") {
+    const slot = appEl.querySelector("[data-preset-save-status]");
+    if (slot) slot.innerHTML = renderPresetSaveStatus(store);
+    const saveBtn = appEl.querySelector("[data-save-global-preset]");
+    if (saveBtn) {
+      const dirty = isResumeDraftDirty(store.resumeDrafts.global, store.globalResume?.document)
+        || !!(store.globalPreset && store.globalPresetDraft
+          && JSON.stringify(store.globalPresetDraft) !== JSON.stringify(store.globalPreset));
+      saveBtn.classList.toggle("is-dirty-pulse", dirty);
+    }
+  }
+}
+
+function flashPresetSaved() {
+  clearTimeout(presetSaveFlashTimer);
+  store.presetSaveFlash = "saved";
+  syncPresetSaveUi();
+  presetSaveFlashTimer = setTimeout(() => {
+    store.presetSaveFlash = "";
+    syncPresetSaveUi();
+  }, 2600);
+}
+
+function resolveActiveResumeDropzone() {
+  if (store.configDrawerAccountId && store.configDrawerTab === "resume") {
+    return appEl.querySelector('.config-drawer [data-resume-dropzone]');
+  }
+  if (store.activeView === "presets" && store.presetSubTab === "resume") {
+    return appEl.querySelector('.preset-page [data-resume-dropzone]');
+  }
+  return null;
 }
 
 function clearDropzoneStates({ includeImporting = false } = {}) {
@@ -145,10 +209,10 @@ function clearDropzoneStates({ includeImporting = false } = {}) {
 }
 
 const DROPZONE_MODES = {
-  valid: ["is-drag-over", "松开导入简历文件", "PDF / DOCX / TXT", "upload", 20, ""],
-  invalid: ["is-drag-invalid", "仅支持 PDF / DOCX / TXT 格式", "不支持该文件类型", "alert", 20, ""],
-  locked: ["is-drag-invalid", "运行中不可替换简历", "请先停止或暂停该账号任务", "alert", 20, ""],
-  importing: ["is-importing", "正在解析简历…", "请稍候", "reload", 18, "spin"],
+  valid: ["is-drag-over", "松开鼠标立即导入并更新简历", "支持 PDF / DOCX / MD / TXT", "upload", 18, ""],
+  invalid: ["is-drag-invalid", "仅支持 PDF / DOCX / MD / TXT 格式", "不支持该文件类型", "alert", 18, ""],
+  locked: ["is-drag-invalid", "运行中不可替换简历", "请先停止或暂停该账号任务", "alert", 18, ""],
+  importing: ["is-importing", "正在解析简历内容…", "请稍候", "reload", 18, "spin"],
 };
 
 function setDropzoneState(dz, mode, subText = "") {
@@ -168,37 +232,94 @@ function setDropzoneState(dz, mode, subText = "") {
 
 function updateDropzoneForPaths(dz, paths) {
   if (!dz) return clearDropzoneStates();
-  if (dz.dataset.locked === "1") return setDropzoneState(dz, "locked");
-  const list = Array.isArray(paths) ? paths : [];
-  if (!list.length) return setDropzoneState(dz, "valid");
-  const valid = pickSupportedResumePath(list);
-  setDropzoneState(dz, valid ? "valid" : "invalid", fileBaseName(valid || list[0]));
+  const res = classifyDropPaths(paths, { locked: dz.dataset.locked === "1" });
+  setDropzoneState(dz, res.mode, res.baseName);
 }
 
-async function runResumeAction(scope, payload, okMsg, { errPrefix = "简历操作失败", onError } = {}) {
+async function runResumeAction(scope, payload, okMsg, { errPrefix = "简历操作失败", onError, collapseRaw = false, silentCancel = false } = {}) {
   const cmd = scope === "account" ? "account_resume_action" : "global_resume_action";
   const body = scope === "account" ? { ...payload, accountId: store.configDrawerAccountId } : payload;
   try {
     const res = await invoke(cmd, body);
-    if (scope === "global") store.globalResume = res || store.globalResume;
-    else if (store.configDrawerSnapshot) store.configDrawerSnapshot.resume = res;
-    toast(okMsg);
+    if (res === null || res === undefined) {
+      onError?.();
+      if (!silentCancel) render();
+      return null;
+    }
+    syncResumeDraft(scope, res, { collapseRaw });
+    if (okMsg) toast(okMsg);
     render();
+    return res;
   } catch (err) {
     onError?.();
     toast(`${errPrefix}：${errMsg(err)}`, "error");
+    render();
+    return null;
   }
 }
 
 async function importResumeByPath(scope, filePath, dz) {
   if (dz?.dataset?.locked === "1") return toast("请先停止或暂停该账号任务，再拖入导入简历", "warn");
-  if (!filePath || !RESUME_EXT_RE.test(filePath)) return toast("仅支持拖入 PDF、DOCX 或 TXT 格式的简历文件", "warn");
+  if (!filePath || !RESUME_EXT_RE.test(filePath)) return toast("仅支持拖入 PDF、DOCX、MD 或 TXT 格式的简历文件", "warn");
   const base = fileBaseName(filePath);
   setDropzoneState(dz, "importing", base);
   await runResumeAction(scope, { action: "import", path: filePath }, `已导入简历：${base}`, {
     errPrefix: "导入简历失败",
+    collapseRaw: true,
     onError: () => clearDropzoneStates({ includeImporting: true }),
   });
+}
+
+async function fileToBase64(file) {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+async function importResumeFromFile(scope, file, dz) {
+  if (!file) return;
+  if (dz?.dataset?.locked === "1") return toast("请先停止或暂停该账号任务，再导入简历", "warn");
+  if (file.path && RESUME_EXT_RE.test(file.path)) return importResumeByPath(scope, file.path, dz);
+  if (!RESUME_EXT_RE.test(file.name || "")) return toast("仅支持导入 PDF、DOCX、MD 或 TXT 格式的简历文件", "warn");
+  if (file.size > MAX_RESUME_FILE_BYTES) return toast("简历文件超过 10 MB 上限", "error");
+  setDropzoneState(dz, "importing", file.name);
+  try {
+    const dataBase64 = await fileToBase64(file);
+    await runResumeAction(scope, { action: "importBytes", name: file.name, dataBase64 }, `已导入简历：${file.name}`, {
+      errPrefix: "导入简历失败",
+      collapseRaw: true,
+      onError: () => clearDropzoneStates({ includeImporting: true }),
+    });
+  } catch (err) {
+    clearDropzoneStates({ includeImporting: true });
+    toast(`读取简历文件失败：${errMsg(err)}`, "error");
+  }
+}
+
+async function handleNativeFileDrag(payload) {
+  const p = payload || {};
+  const dz = resolveActiveResumeDropzone();
+  if (p.phase === "enter" || p.phase === "over") {
+    if (p.phase === "enter" && Array.isArray(p.paths)) draggedPaths = p.paths;
+    updateDropzoneForPaths(dz, draggedPaths);
+  } else if (p.phase === "drop") {
+    const paths = Array.isArray(p.paths) && p.paths.length ? p.paths : draggedPaths;
+    draggedPaths = [];
+    clearDropzoneStates();
+    if (!dz || !paths.length) return;
+    if (isDuplicateDrop(lastResumeDrop, paths, Date.now())) return;
+    lastResumeDrop = makeDropStamp(paths, Date.now());
+    const targetPath = pickSupportedResumePath(paths) || paths[0] || "";
+    await importResumeByPath(dz.dataset.scope || "global", targetPath, dz);
+  } else if (p.phase === "leave") {
+    draggedPaths = [];
+    clearDropzoneStates();
+  }
 }
 
 function isHtml5FileAllowed(dt) {
@@ -209,8 +330,40 @@ function isHtml5FileAllowed(dt) {
   return items.some((it) => {
     if (it.kind !== "file") return false;
     const t = String(it.type || "").toLowerCase();
-    return !t || t === "application/pdf" || t === "text/plain" || t.includes("wordprocessingml") || t.includes("msword");
+    return !t || t === "application/pdf" || t === "text/plain" || t === "text/markdown" || t.includes("wordprocessingml") || t.includes("msword");
   });
+}
+
+async function saveDirtyResume(scope) {
+  const snap = getResumeSnapshotByScope(scope);
+  const draft = store.resumeDrafts[scope];
+  if (!isResumeDraftDirty(draft, snap?.document || null)) return { saved: false, ok: true };
+  const check = validateResumeSavePayload(draft, snap?.document || null);
+  if (!check.ok) {
+    toast(check.error, "warn");
+    return { saved: false, ok: false };
+  }
+  const cmd = scope === "account" ? "account_resume_action" : "global_resume_action";
+  const body = scope === "account" ? { ...check.payload, accountId: store.configDrawerAccountId } : check.payload;
+  const res = await invoke(cmd, body);
+  if (res) syncResumeDraft(scope, res);
+  return { saved: true, ok: true };
+}
+
+function commitResumeSkills(inputEl) {
+  const scope = inputEl.dataset.scope || "global";
+  const draft = ensureResumeDraft(scope);
+  if (!draft.profile) draft.profile = { summary: "", skills: [], experiences: [], strengths: [] };
+  const raw = inputEl.value;
+  if (!raw.trim()) return;
+  const { items, addedCount, capped } = appendSkills(draft.profile.skills, raw);
+  draft.profile.skills = items;
+  inputEl.value = "";
+  if (capped) toast(`核心技能最多保留 ${MAX_PROFILE_ITEMS} 项`, "warn");
+  if (addedCount > 0 || capped) {
+    render();
+    appEl.querySelector(`[data-resume-skill-input][data-scope="${scope}"]`)?.focus();
+  }
 }
 
 const pickRegistryNums = (reg) => ({
@@ -397,7 +550,7 @@ async function loadGlobalPreset() {
       store.globalPresetDraft = structuredClone(store.globalPreset);
       if (!store.llmSavedSnapshot) store.llmSavedSnapshot = buildAiSnapshot(store.globalPresetDraft.llm, store.llm);
     }
-    if (res?.resume) store.globalResume = res.resume;
+    if (res?.resume) syncResumeDraft("global", res.resume, { collapseRaw: false });
   } catch {}
 }
 
@@ -479,6 +632,8 @@ async function openConfigDrawer(accountId) {
     store.configDrawerDraft = normalizeConfig(snap?.config || store.globalPreset);
     store.configDrawerOverrides = structuredClone(snap?.overrides || {});
     store.configDrawerOverrideKeys = snap?.overrideKeys || [];
+    store.resumeDrafts.account = buildResumeDraft((snap?.resume || store.globalResume)?.document || null);
+    store.resumeUi.account = { rawExpanded: false, analyzing: false };
     render();
   } catch (err) {
     store.configDrawerAccountId = null;
@@ -807,6 +962,7 @@ function render() {
     if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
   }
   holidayEngine.resyncAfterRender();
+  fitAutoGrowTextareas();
   watchPreviewViewport();
 }
 
@@ -956,14 +1112,27 @@ appEl.addEventListener("click", async (ev) => {
   if (ds.cdSub) { store.configDrawerTab = ds.cdSub; return render(); }
   if (ds.saveGlobalPreset !== undefined) {
     try {
+      const resumeRes = await saveDirtyResume("global");
+      if (!resumeRes.ok) return;
       await invoke("global_preset_save", { config: store.globalPresetDraft });
       store.globalPreset = structuredClone(store.globalPresetDraft);
-      toast("全局策略模板已保存并同步至空闲账号");
+      toast(resumeRes.saved ? "全局策略模板与简历画像已保存" : "全局策略模板已保存并同步至空闲账号");
+      render();
+      flashPresetSaved();
     } catch (err) { toast(`保存失败：${errMsg(err)}`, "error"); }
     return;
   }
   if (ds.saveAccountConfig !== undefined && store.configDrawerAccountId) {
-    return applyAccountConfigSave(store.configDrawerAccountId, { overrides: store.configDrawerOverrides }, "已保存此账号独立配置");
+    try {
+      const resumeRes = await saveDirtyResume("account");
+      if (!resumeRes.ok) return;
+      await applyAccountConfigSave(
+        store.configDrawerAccountId,
+        { overrides: store.configDrawerOverrides },
+        resumeRes.saved ? "已保存账号独立配置与简历画像" : "已保存此账号独立配置",
+      );
+    } catch (err) { toast(`保存失败：${errMsg(err)}`, "error"); }
+    return;
   }
   if (ds.resetSection && store.configDrawerAccountId) {
     const keys = store.configDrawerOverrideKeys.filter((k) => k === ds.resetSection || k.startsWith(`${ds.resetSection}.`));
@@ -1046,20 +1215,93 @@ appEl.addEventListener("click", async (ev) => {
     }
     return;
   }
+  if (ds.toggleResumeRaw !== undefined) {
+    const scope = ds.scope || "global";
+    store.resumeUi[scope].rawExpanded = !store.resumeUi[scope].rawExpanded;
+    return render();
+  }
+  if (ds.resumeInitProfile !== undefined) {
+    const scope = ds.scope || "global";
+    const draft = ensureResumeDraft(scope);
+    if (!draft.profile) draft.profile = { summary: "", skills: [], experiences: [], strengths: [] };
+    render();
+    appEl.querySelector(`[data-resume-summary][data-scope="${scope}"]`)?.focus();
+    return;
+  }
+  if (ds.resumeSkillRemove !== undefined) {
+    const scope = ds.scope || "global";
+    const draft = ensureResumeDraft(scope);
+    if (draft.profile) draft.profile.skills = removeListItem(draft.profile.skills, Number(ds.resumeSkillRemove));
+    return render();
+  }
+  if (ds.resumeBulletAdd) {
+    const scope = ds.scope || "global";
+    const field = ds.resumeBulletAdd;
+    const draft = ensureResumeDraft(scope);
+    if (!draft.profile) draft.profile = { summary: "", skills: [], experiences: [], strengths: [] };
+    const list = draft.profile[field] || [];
+    if (list.length >= MAX_PROFILE_ITEMS) return toast(`每栏最多 ${MAX_PROFILE_ITEMS} 条`, "warn");
+    draft.profile[field] = [...list, ""];
+    const nextIdx = draft.profile[field].length - 1;
+    render();
+    appEl.querySelector(`[data-resume-bullet-field="${field}"][data-resume-bullet-idx="${nextIdx}"][data-scope="${scope}"]`)?.focus();
+    return;
+  }
+  if (ds.resumeBulletRemove) {
+    const scope = ds.scope || "global";
+    const field = ds.resumeBulletRemove;
+    const draft = ensureResumeDraft(scope);
+    if (draft.profile) draft.profile[field] = removeListItem(draft.profile[field], Number(ds.resumeBulletIdx));
+    return render();
+  }
   if (ds.stratResume) {
-    const payload = { action: ds.stratResume };
-    const readVal = (sel) => appEl.querySelector(`${sel}[data-scope="${ds.scope}"]`)?.value || "";
-    const readLines = (k) => readVal(`[data-strat-profile="${k}"]`).split("\n").map((s) => s.trim()).filter(Boolean);
-    if (ds.stratResume === "saveText") payload.text = readVal("[data-strat-resume-text]");
-    if (ds.stratResume === "saveProfile") {
-      payload.profile = {
-        summary: readVal('[data-strat-profile="summary"]').trim(),
-        skills: readLines("skills"),
-        experiences: readLines("experiences"),
-        strengths: readLines("strengths"),
-      };
+    const scope = ds.scope || "global";
+    if (ds.stratResume === "import") {
+      if (!isTauri()) {
+        appEl.querySelector(`[data-resume-file-input][data-scope="${scope}"]`)?.click();
+        return;
+      }
+      return runResumeAction(scope, { action: "import" }, "已导入简历文件", {
+        errPrefix: "导入简历失败",
+        collapseRaw: true,
+        silentCancel: true,
+      });
     }
-    return runResumeAction(ds.scope, payload, "简历操作已完成");
+    if (ds.stratResume === "clear") {
+      return runResumeAction(scope, { action: "clear" }, "已移除当前简历", { collapseRaw: true });
+    }
+    if (ds.stratResume === "analyze") {
+      const draft = ensureResumeDraft(scope);
+      const snap = getResumeSnapshotByScope(scope);
+      if (!String(draft.text || "").trim()) return toast("请先拖入简历文件或粘贴简历正文", "warn");
+      store.resumeUi[scope].analyzing = true;
+      render();
+      try {
+        if (draft.text !== (snap?.document?.text || "")) {
+          const saved = await invoke(
+            scope === "account" ? "account_resume_action" : "global_resume_action",
+            scope === "account"
+              ? { action: "saveAll", accountId: store.configDrawerAccountId, text: draft.text }
+              : { action: "saveAll", text: draft.text },
+          );
+          if (saved) syncResumeDraft(scope, saved);
+        }
+        const latestRev = getResumeSnapshotByScope(scope)?.document?.revision;
+        await runResumeAction(
+          scope,
+          { action: "analyze", ...(latestRev ? { revision: latestRev } : {}) },
+          "已完成 AI 人才画像提取",
+          { errPrefix: "AI 提取画像失败", collapseRaw: true },
+        );
+      } catch (err) {
+        toast(`AI 提取画像失败：${errMsg(err)}`, "error");
+      } finally {
+        store.resumeUi[scope].analyzing = false;
+        render();
+      }
+      return;
+    }
+    return;
   }
 
   // History actions
@@ -1332,6 +1574,39 @@ appEl.addEventListener("input", (ev) => {
   }
 
   const scope = ds.scope || (el.closest(".config-drawer") ? "account" : "global");
+  if (ds.stratResumeText !== undefined) {
+    const draft = ensureResumeDraft(scope);
+    draft.text = el.value;
+    const counter = el.closest(".resume-raw-drawer")?.querySelector(".rrd-label em");
+    if (counter) counter.textContent = `${el.value.length.toLocaleString()} / 60,000 字`;
+    return syncPresetSaveUi();
+  }
+  if (ds.resumeSummary !== undefined) {
+    const draft = ensureResumeDraft(scope);
+    if (!draft.profile) draft.profile = { summary: "", skills: [], experiences: [], strengths: [] };
+    draft.profile.summary = el.value;
+    autoGrow(el);
+    const counter = el.closest(".persona-summary-card")?.querySelector(".persona-count");
+    if (counter) counter.textContent = `${el.value.length} / 4,000`;
+    return syncPresetSaveUi();
+  }
+  if (ds.resumeBulletField) {
+    const draft = ensureResumeDraft(scope);
+    if (!draft.profile) draft.profile = { summary: "", skills: [], experiences: [], strengths: [] };
+    const field = ds.resumeBulletField;
+    const idx = Number(ds.resumeBulletIdx);
+    const list = Array.isArray(draft.profile[field]) ? [...draft.profile[field]] : [];
+    if (Number.isInteger(idx) && idx >= 0 && idx < list.length) {
+      list[idx] = el.value;
+      draft.profile[field] = list;
+    }
+    autoGrow(el);
+    return syncPresetSaveUi();
+  }
+  if (ds.resumeSkillInput !== undefined) {
+    if (!ev.isComposing && /[,，、;；\n]/.test(el.value)) commitResumeSkills(el);
+    return;
+  }
   const cfg = getCfgByScope(scope);
   if (!cfg) return;
   if (ds.tagInput !== undefined) {
@@ -1384,9 +1659,26 @@ appEl.addEventListener("input", (ev) => {
   }
 });
 
-// Tag input keyboard & blur handling
+// Tag & Skill input keyboard & blur handling
 appEl.addEventListener("keydown", (ev) => {
   const el = ev.target;
+  if (el?.dataset?.resumeSkillInput !== undefined && !ev.isComposing) {
+    if (ev.key === "Enter" || ev.key === "," || ev.key === "，" || ev.key === "、") {
+      ev.preventDefault();
+      commitResumeSkills(el);
+      return;
+    }
+    if (ev.key === "Backspace" && el.value === "") {
+      const scope = el.dataset.scope || "global";
+      const draft = ensureResumeDraft(scope);
+      if (draft.profile?.skills?.length) {
+        draft.profile.skills = draft.profile.skills.slice(0, -1);
+        render();
+        appEl.querySelector(`[data-resume-skill-input][data-scope="${scope}"]`)?.focus();
+      }
+    }
+    return;
+  }
   if (el?.dataset?.tagInput === undefined || ev.isComposing) return;
   if (ev.key === "Enter" || ev.key === "," || ev.key === "，") {
     ev.preventDefault();
@@ -1411,12 +1703,19 @@ appEl.addEventListener("keydown", (ev) => {
 appEl.addEventListener("blur", (ev) => {
   const el = ev.target;
   if (el?.dataset?.tagInput !== undefined && el.value.trim()) commitTagsFromText(el, el.value);
+  if (el?.dataset?.resumeSkillInput !== undefined && el.value.trim()) commitResumeSkills(el);
 }, true);
 
 // Change handler
 appEl.addEventListener("change", async (ev) => {
   const el = ev.target;
   const ds = el.dataset || {};
+  if (ds.resumeFileInput !== undefined) {
+    const file = el.files?.[0];
+    el.value = "";
+    if (file) await importResumeFromFile(ds.scope || "global", file, el.closest("[data-resume-dropzone]"));
+    return;
+  }
   if (ds.regNum) {
     store.registry[ds.regNum] = parseLeadingZeroSafeInt(el.value, 1);
     const payload = pickRegistryNums(store.registry);
@@ -1602,22 +1901,7 @@ async function handleAppEvent(ev) {
     return render();
   }
   if (ev.type === "file_drag") {
-    const p = ev.payload || {};
-    const sf = Number(p.scaleFactor) > 0 ? Number(p.scaleFactor) : (window.devicePixelRatio || 1);
-    const [cssX, cssY] = [Number(p.x) / sf, Number(p.y) / sf];
-    if (p.phase === "enter" || p.phase === "over") {
-      if (p.phase === "enter") draggedPaths = Array.isArray(p.paths) ? p.paths : [];
-      updateDropzoneForPaths(findActiveDropzone(cssX, cssY), draggedPaths);
-    } else if (p.phase === "drop") {
-      const paths = Array.isArray(p.paths) && p.paths.length ? p.paths : draggedPaths;
-      draggedPaths = [];
-      const dz = findActiveDropzone(cssX, cssY);
-      clearDropzoneStates();
-      if (dz) await importResumeByPath(dz.dataset.scope || "global", pickSupportedResumePath(paths) || paths[0] || "", dz);
-    } else if (p.phase === "leave") {
-      draggedPaths = [];
-      clearDropzoneStates();
-    }
+    await handleNativeFileDrag(ev.payload);
     return;
   }
   if (ev.type === "window_focus") { store.windowFocused = Boolean(ev.payload?.focused); return syncHolidayState(); }
@@ -1743,6 +2027,7 @@ async function boot() {
   if (isTauri()) store.isMaximized = await windowAction("isMaximized").catch(() => false);
 
   await listenEvents(handleAppEvent);
+  await listenNativeDragDrop(handleNativeFileDrag);
   if (isTauri()) setTimeout(() => checkAppUpdate({ silent: true }), 3000);
 
   setInterval(() => {
@@ -1763,7 +2048,7 @@ async function boot() {
   window.addEventListener("drop", (ev) => { ev.preventDefault(); clearDropzoneStates(); });
 
   const handleHtml5Drag = (ev) => {
-    const dz = ev.target.closest?.("[data-resume-dropzone]");
+    const dz = resolveActiveResumeDropzone();
     if (!dz) return ev.type === "dragover" ? clearDropzoneStates() : undefined;
     ev.preventDefault();
     if (ev.type === "dragover" && ev.dataTransfer) ev.dataTransfer.dropEffect = dz.dataset.locked === "1" ? "none" : "copy";
@@ -1772,12 +2057,11 @@ async function boot() {
   appEl.addEventListener("dragenter", handleHtml5Drag);
   appEl.addEventListener("dragover", handleHtml5Drag);
   appEl.addEventListener("dragleave", (ev) => {
-    const dz = ev.target.closest?.("[data-resume-dropzone]");
-    if (!dz || (ev.relatedTarget && dz.contains(ev.relatedTarget))) return;
-    dz.classList.remove("is-drag-over", "is-drag-invalid");
+    if (ev.relatedTarget && appEl.contains(ev.relatedTarget)) return;
+    clearDropzoneStates();
   });
   appEl.addEventListener("drop", async (ev) => {
-    const dz = ev.target.closest?.("[data-resume-dropzone]");
+    const dz = resolveActiveResumeDropzone();
     if (!dz) return;
     ev.preventDefault();
     ev.stopPropagation();
@@ -1786,8 +2070,11 @@ async function boot() {
     const files = [...(ev.dataTransfer?.files || [])];
     if (!files.length) return;
     const picked = files.find((f) => RESUME_EXT_RE.test(f.name || ""));
-    if (!picked) return toast("仅支持拖入 PDF、DOCX 或 TXT 格式的简历文件", "warn");
-    await importResumeByPath(dz.dataset.scope || "global", picked.path || picked.name, dz);
+    if (!picked) return toast("仅支持拖入 PDF、DOCX、MD 或 TXT 格式的简历文件", "warn");
+    const stampKey = [picked.path || picked.name];
+    if (isDuplicateDrop(lastResumeDrop, stampKey, Date.now())) return;
+    lastResumeDrop = makeDropStamp(stampKey, Date.now());
+    await importResumeFromFile(dz.dataset.scope || "global", picked, dz);
   });
 
   document.addEventListener("visibilitychange", () => syncHolidayState());

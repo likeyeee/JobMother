@@ -24,8 +24,9 @@ pub use matching::{
     required_keyword_present, Rejection,
 };
 pub use resume::{
-    clean_text, extract_docx, extract_pdf, extract_resume, extract_txt, ResumeDocument,
-    ResumeError, ResumeProfile, ResumeSnapshot, ResumeState, ResumeStore,
+    clean_text, decode_base64_strict, extract_docx, extract_pdf, extract_resume,
+    extract_resume_bytes, extract_txt, ResumeDocument, ResumeError, ResumeProfile, ResumeSnapshot,
+    ResumeState, ResumeStore,
 };
 pub use review::{
     build_review_request_payload, business_enabled, failure_reason, targets, title_rejection,

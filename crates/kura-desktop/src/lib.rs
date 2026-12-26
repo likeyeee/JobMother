@@ -242,44 +242,52 @@ pub fn run() {
             fit_ui_webview(&main_win, &ui_view);
             webview_host::enable_clipsiblings(&ui_view);
 
-            // Native drag-and-drop bridge strictly on the `"ui"` webview.
-            let dnd_app = app_handle.clone();
-            let dnd_win = main_win.clone();
-            let dnd_last_over = Arc::new(Mutex::new(None::<Instant>));
-            ui_view.on_webview_event(move |event| {
-                let WebviewEvent::DragDrop(dd) = event else {
-                    return;
-                };
-                let sf = dnd_win.scale_factor().unwrap_or(1.0);
-                let mut last_over = dnd_last_over.lock().unwrap_or_else(|e| e.into_inner());
+            // Native drag-and-drop bridge on both the `"ui"` child webview and `main` window.
+            fn forward_drag_drop(
+                app: &AppHandle,
+                win: &Window,
+                last_over: &Mutex<Option<Instant>>,
+                dd: &DragDropEvent,
+            ) {
+                let sf = win.scale_factor().unwrap_or(1.0);
+                let mut guard = last_over.lock().unwrap_or_else(|e| e.into_inner());
                 let (phase, paths, pos) = match dd {
                     DragDropEvent::Enter { paths, position } => {
-                        *last_over = None;
+                        *guard = None;
                         ("enter", Some(paths.as_slice()), Some((position.x, position.y)))
                     }
                     DragDropEvent::Over { position } => {
                         let now = Instant::now();
-                        if last_over.is_some_and(|p| now.duration_since(p) < Duration::from_millis(40)) {
+                        if guard.is_some_and(|p| now.duration_since(p) < Duration::from_millis(40)) {
                             return;
                         }
-                        *last_over = Some(now);
+                        *guard = Some(now);
                         ("over", None, Some((position.x, position.y)))
                     }
                     DragDropEvent::Drop { paths, position } => {
-                        *last_over = None;
+                        *guard = None;
                         ("drop", Some(paths.as_slice()), Some((position.x, position.y)))
                     }
                     DragDropEvent::Leave => {
-                        *last_over = None;
+                        *guard = None;
                         ("leave", None, None)
                     }
                     _ => return,
                 };
-                drop(last_over);
+                drop(guard);
                 events::emit_file_drag(
-                    &dnd_app,
+                    app,
                     events::build_file_drag_payload(phase, paths, pos, sf),
                 );
+            }
+            let dnd_last_over = Arc::new(Mutex::new(None::<Instant>));
+            let dnd_app = app_handle.clone();
+            let dnd_win = main_win.clone();
+            let dnd_lo_ui = dnd_last_over.clone();
+            ui_view.on_webview_event(move |event| {
+                if let WebviewEvent::DragDrop(dd) = event {
+                    forward_drag_drop(&dnd_app, &dnd_win, &dnd_lo_ui, dd);
+                }
             });
 
             let spotlight = SpotlightRouter::new(SpotlightWindow::new(
@@ -347,7 +355,11 @@ pub fn run() {
             let app_win = app_handle.clone();
             let q_flag = quitting.clone();
             let qp_flag = quit_prompting.clone();
+            let dnd_lo_win = dnd_last_over.clone();
             main_win.on_window_event(move |event| match event {
+                WindowEvent::DragDrop(dd) => {
+                    forward_drag_drop(&app_win, &win_ev, &dnd_lo_win, dd);
+                }
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                     fit_ui_webview(&win_ev, &ui_ev);
                     host_win.on_window_resized();
