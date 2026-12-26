@@ -460,6 +460,128 @@ async fn boss_gate_blocks_wapi_36_and_chat_binding_script_builds() {
     assert_eq!(conv.reply_key.len(), 64);
 }
 
+#[tokio::test]
+async fn boss_city_switching_enforces_beijing_url_code_and_ignores_unselected_chips() {
+    use kura_adapters_a::boss::{boss_city_code, with_boss_city_param};
+
+    assert_eq!(boss_city_code("北京"), Some("101010100"));
+    assert_eq!(boss_city_code("北京市"), Some("101010100"));
+    assert_eq!(boss_city_code("泉州"), Some("101230500"));
+    assert_eq!(boss_city_code("全国"), Some("100010000"));
+    assert_eq!(
+        with_boss_city_param("https://www.zhipin.com/web/geek/jobs?query=AI&city=101230500", "101010100"),
+        "https://www.zhipin.com/web/geek/jobs?query=AI&city=101010100"
+    );
+
+    // Start on Quanzhou (`city=101230500`); selecting Beijing MUST navigate to `city=101010100`
+    // and never falsely accept unselected `.city-label` chips.
+    let adapter = BossAdapter::new();
+    let mut cfg = Config::default();
+    cfg.browser.timeout_seconds = 3;
+    cfg.search.city = "北京".to_string();
+
+    let page = MockPage::new(
+        Platform::Boss,
+        "https://www.zhipin.com/web/geek/jobs?query=AI%E5%BA%94%E7%94%A8&city=101230500",
+        Arc::new(|script, _| {
+            if script.contains("challenge") {
+                json!({ "text": "正常搜索结果", "challenge": false })
+            } else if script.contains("isActiveCityEl") {
+                json!(false)
+            } else if script.contains("/job_detail/") {
+                json!({
+                    "status": "ok",
+                    "rows": [{
+                        "url": "https://www.zhipin.com/job_detail/a1.html",
+                        "title": "AI应用开发",
+                        "company": "北京某科技"
+                    }]
+                })
+            } else if script.contains("t !== '推荐'") || script.contains("document.querySelector(sel)") {
+                json!(true)
+            } else {
+                json!(false)
+            }
+        }),
+    );
+
+    adapter.select_city(&page, &cfg, "北京").await.unwrap();
+    let final_url = page.url().await.unwrap();
+    assert!(
+        final_url.contains("city=101010100"),
+        "expected Beijing city code in URL, got: {final_url}"
+    );
+    assert!(
+        adapter.confirm_search_filter_receipts(&final_url, "采集").is_ok(),
+        "city receipt must accept Beijing URL"
+    );
+    assert!(
+        adapter
+            .confirm_search_filter_receipts(
+                "https://www.zhipin.com/web/geek/jobs?query=AI&city=101230500",
+                "采集"
+            )
+            .is_err(),
+        "city receipt must reject silent drift back to Quanzhou"
+    );
+}
+
+#[tokio::test]
+async fn boss_detail_inspection_recognizes_heading_with_share_and_report_buttons() {
+    let adapter = BossAdapter::new();
+    let mut cfg = Config::default();
+    cfg.browser.timeout_seconds = 3;
+    let job = Job::new(
+        "job_fde_123",
+        "AI FDE 渠道合伙人（企业落地 / 培训）",
+        "温州欢腾软件有限公司",
+        "https://www.zhipin.com/job_detail/job_fde_123.html",
+    );
+
+    let saw_desc_sel_in_wait = Arc::new(Mutex::new(false));
+    let saw_flag = saw_desc_sel_in_wait.clone();
+    let page = MockPage::new(
+        Platform::Boss,
+        "https://www.zhipin.com/web/geek/jobs?query=AI",
+        Arc::new(move |script, arg| {
+            if script.contains("challenge") {
+                json!({ "text": "正常详情页", "challenge": false })
+            } else if script.contains("hasDesc") && script.contains("isDescHeading") {
+                if arg
+                    .and_then(|v| v.get("descSel"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .contains(".job-sec-text")
+                {
+                    *saw_flag.lock().unwrap() = true;
+                }
+                json!(true)
+            } else if script.contains("bodyText") && script.contains("isDescHeading") {
+                json!({
+                    "bodyText": "AI FDE 渠道合伙人（企业落地 / 培训） 温州欢腾软件有限公司 职位描述 微信扫码分享 举报 我们在做 AI FDE",
+                    "description": "我们在做 AI FDE（前沿部署工程师）方向的落地服务与人才培养。",
+                    "benefits": "生日福利 / 节日福利",
+                    "tags": "泉州 / 经验不限 / 学历不限",
+                    "salary": "50-80K",
+                    "recruiter": "张总"
+                })
+            } else {
+                json!(null)
+            }
+        }),
+    );
+
+    let inspected = adapter.inspect_job(&page, &job, &cfg).await.unwrap();
+    assert!(*saw_desc_sel_in_wait.lock().unwrap(), "wait loop must probe .job-sec-text alongside heading");
+    assert!(inspected.description.contains("AI FDE"));
+    assert_eq!(inspected.salary, "50-80K");
+
+    // Verify approved public script also allows <h3>职位描述 微信扫码分享 举报</h3>
+    let approved_js = BossAdapter::build_approved_public_script(".job-sec-text");
+    assert!(approved_js.contains("isDescHeading"));
+    assert!(approved_js.contains("nodeType === 3"));
+}
+
 // ─────────────────────────── ZHAOPIN TESTS ───────────────────────────
 
 #[test]

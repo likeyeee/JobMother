@@ -41,14 +41,17 @@ pub const DEFAULT_SELECTORS: &[(&str, &str)] = &[
     ),
     (
         "city_trigger",
-        ".city-label, .city-select-label, .city-name, .city-area-select, .condition-city, .filter-city",
+        ".cur-city-label, .city-select-label, .nav-city-box, .city-area-select, .condition-city, .filter-city",
     ),
     ("city_dialog", ".city-select-dialog"),
-    ("city_current", ".cur-city-label, .city-label"),
+    (
+        "city_current",
+        ".cur-city-label, .nav-city-selected, .city-label.active, .city-item.active, .condition-city-select .active",
+    ),
     ("filter_root", ".condition-filter-select"),
     (
         "description",
-        ".job-sec-text, .job-description, .job-detail-description",
+        ".job-sec-text, .job-description, .job-detail-description, .detail-content .text",
     ),
     (
         "detail_benefits",
@@ -89,6 +92,102 @@ pub const DEFAULT_SELECTORS: &[(&str, &str)] = &[
     ),
     ("inbox_position", ".chat-position-content .position-name"),
 ];
+
+/// Canonical BOSS直聘 city query codes (`?city=<code>`).
+/// Passing the explicit city code prevents BOSS from silently defaulting to the user's IP/profile city.
+pub fn boss_city_code(city: &str) -> Option<&'static str> {
+    let clean = city.trim().trim_end_matches('市');
+    match clean {
+        "全国" => Some("100010000"),
+        "北京" => Some("101010100"),
+        "上海" => Some("101020100"),
+        "天津" => Some("101030100"),
+        "重庆" => Some("101040100"),
+        "哈尔滨" => Some("101050100"),
+        "长春" => Some("101060100"),
+        "沈阳" => Some("101070100"),
+        "大连" => Some("101070200"),
+        "呼和浩特" => Some("101080100"),
+        "石家庄" => Some("101090100"),
+        "保定" => Some("101090200"),
+        "唐山" => Some("101090500"),
+        "太原" => Some("101100100"),
+        "西安" => Some("101110100"),
+        "济南" => Some("101120100"),
+        "青岛" => Some("101120200"),
+        "烟台" => Some("101120500"),
+        "潍坊" => Some("101120600"),
+        "乌鲁木齐" => Some("101130100"),
+        "拉萨" => Some("101140100"),
+        "西宁" => Some("101150100"),
+        "兰州" => Some("101160100"),
+        "银川" => Some("101170100"),
+        "郑州" => Some("101180100"),
+        "洛阳" => Some("101180900"),
+        "南京" => Some("101190100"),
+        "无锡" => Some("101190200"),
+        "苏州" => Some("101190400"),
+        "南通" => Some("101190500"),
+        "扬州" => Some("101190600"),
+        "徐州" => Some("101190800"),
+        "常州" => Some("101191100"),
+        "武汉" => Some("101200100"),
+        "杭州" => Some("101210100"),
+        "嘉兴" => Some("101210300"),
+        "宁波" => Some("101210400"),
+        "绍兴" => Some("101210500"),
+        "台州" => Some("101210600"),
+        "温州" => Some("101210700"),
+        "金华" => Some("101210900"),
+        "合肥" => Some("101220100"),
+        "芜湖" => Some("101220300"),
+        "福州" => Some("101230100"),
+        "厦门" => Some("101230200"),
+        "莆田" => Some("101230400"),
+        "泉州" => Some("101230500"),
+        "漳州" => Some("101230600"),
+        "南昌" => Some("101240100"),
+        "长沙" => Some("101250100"),
+        "贵阳" => Some("101260100"),
+        "成都" => Some("101270100"),
+        "广州" => Some("101280100"),
+        "惠州" => Some("101280300"),
+        "汕头" => Some("101280500"),
+        "深圳" => Some("101280600"),
+        "珠海" => Some("101280700"),
+        "佛山" => Some("101280800"),
+        "江门" => Some("101281100"),
+        "东莞" => Some("101281600"),
+        "中山" => Some("101281700"),
+        "昆明" => Some("101290100"),
+        "南宁" => Some("101300100"),
+        "桂林" => Some("101300500"),
+        "海口" => Some("101310100"),
+        "三亚" => Some("101310200"),
+        _ => None,
+    }
+}
+
+/// Replace or append `city=<code>` on a BOSS search URL while preserving all other query parameters.
+pub fn with_boss_city_param(raw_url: &str, code: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw_url) else {
+        return format!("{JOBS_URL}?city={code}");
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != "city")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("city", code);
+    }
+    parsed.to_string()
+}
 
 pub fn default_selector(key: &str, config: &Config) -> String {
     if let Some(custom) = config.selectors.get(key) {
@@ -607,29 +706,122 @@ impl BossAdapter {
     }
 
     async fn current_city_is(&self, page: &dyn PageHandle, config: &Config, city: &str) -> Result<bool, KuraError> {
+        let target_norm = city.trim().trim_end_matches('市');
+        let cur_url = page.url().await.unwrap_or_default();
+        if let Some(expected_code) = boss_city_code(city) {
+            if let Some(vals) = parse_query_map(&cur_url).get("city") {
+                return Ok(vals.len() == 1 && vals[0] == expected_code);
+            }
+        }
         let sel = default_selector("city_current", config);
         let val = page
             .evaluate_with_arg(
                 r#"args => {
   const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');
+  const norm = s => (s || '').replace(/[\s\uE000-\uF8FF]/g, '').replace(/\[?切换\]?$/g, '').replace(/市$/, '');
+  const isActiveCityEl = e => {
+    const cls = String(e.className || '');
+    if (/\b(cur-city-label|nav-city-selected)\b/.test(cls)) return true;
+    if (/\b(active|selected|is-active)\b/.test(cls)) return true;
+    if (e.getAttribute('aria-current') === 'true' || e.getAttribute('aria-selected') === 'true') return true;
+    return !!e.closest('.cur-city-label, .nav-city-selected');
+  };
   for (const e of document.querySelectorAll(args.sel)) {
-    if (!vis(e)) continue;
-    const text = (e.innerText || '').replace(/[\s\uE000-\uF8FF]/g, '');
-    if (text === args.city) return true;
+    if (!vis(e) || !isActiveCityEl(e)) continue;
+    if (norm(e.innerText) === args.city) return true;
   }
   return false;
 }"#,
-                json!({ "sel": sel, "city": city }),
+                json!({ "sel": sel, "city": target_norm }),
             )
             .await?;
         Ok(val.as_bool().unwrap_or(false))
     }
 
+    async fn wait_city_applied(&self, page: &dyn PageHandle, config: &Config, city: &str) -> Result<bool, KuraError> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.gate(page, config).await?;
+            if self.current_city_is(page, config, city).await? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
+    }
+
+    fn record_city_receipt(&self, url: &str) {
+        if let Some(vals) = parse_query_map(url).get("city").filter(|v| !v.is_empty()) {
+            self.state
+                .lock()
+                .unwrap()
+                .search_filter_receipts
+                .insert("city".to_string(), vals.clone());
+        }
+    }
+
     pub async fn select_city(&self, page: &dyn PageHandle, config: &Config, city: &str) -> Result<(), KuraError> {
         self.gate(page, config).await?;
         if self.current_city_is(page, config, city).await? {
+            self.record_city_receipt(&page.url().await?);
             return Ok(());
         }
+        self.state
+            .lock()
+            .unwrap()
+            .search_filter_receipts
+            .remove("city");
+
+        // Fast & deterministic path: apply canonical BOSS `?city=<code>` directly on the search URL.
+        if let Some(code) = boss_city_code(city) {
+            let cur_url = page.url().await?;
+            let next_url = with_boss_city_param(&cur_url, code);
+            page.goto(&next_url).await?;
+            self.wait_ready(page, config).await?;
+            if self.wait_city_applied(page, config, city).await? {
+                self.wait_results(page, config).await?;
+                self.record_city_receipt(&page.url().await?);
+                return Ok(());
+            }
+        }
+
+        // Direct hot-city chip click on search page (e.g. when a city is visible in the hot-city bar).
+        let target_norm = city.trim().trim_end_matches('市');
+        let hot_chip = page
+            .evaluate_with_arg(
+                r#"args => {
+  const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');
+  const norm = s => (s || '').replace(/[\s\uE000-\uF8FF]/g, '').replace(/市$/, '');
+  const roots = [...document.querySelectorAll('.condition-city-select, .city-bar, .hot-city-list, .search-condition-wrapper, .filter-select-box')].filter(vis);
+  const hits = [];
+  for (const root of roots) {
+    for (const e of root.querySelectorAll('a, li, span, button')) {
+      if (!vis(e) || e.children.length) continue;
+      if (norm(e.innerText) === args.city) hits.push(e);
+    }
+  }
+  const uniq = [...new Set(hits)];
+  if (uniq.length !== 1) return null;
+  const r = uniq[0].getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+}"#,
+                json!({ "city": target_norm }),
+            )
+            .await?;
+        if let (Some(hx), Some(hy)) = (
+            hot_chip.get("x").and_then(Value::as_f64),
+            hot_chip.get("y").and_then(Value::as_f64),
+        ) {
+            page.click(hx, hy, MouseButton::Left).await?;
+            if self.wait_city_applied(page, config, city).await? {
+                self.wait_results(page, config).await?;
+                self.record_city_receipt(&page.url().await?);
+                return Ok(());
+            }
+        }
+
         let city_trigger = default_selector("city_trigger", config);
         let city_dialog = default_selector("city_dialog", config);
         let trigger = page
@@ -639,7 +831,7 @@ impl BossAdapter {
   const pathFn = {CSS_PATH_JS};
   const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');
   const exact = [...document.querySelectorAll('*')].filter(e =>
-    vis(e) && !e.children.length && (e.innerText || '').trim() === '城市');
+    vis(e) && !e.children.length && ['城市', '全部城市', '切换'].includes((e.innerText || '').replace(/[\[\]\s]/g, '')));
   let candidates = exact;
   if (!candidates.length) {{
     const all = [...document.querySelectorAll(args.sel)].filter(e =>
@@ -647,7 +839,6 @@ impl BossAdapter {
     candidates = all.filter(e => !all.some(child => child !== e && e.contains(child)));
   }}
   if (!candidates.length) return {{ error: '找不到筛选入口：城市' }};
-  if (candidates.length !== 1) return {{ error: '城市筛选入口匹配到 ' + candidates.length + ' 个可见控件，未猜测点击目标' }};
   const t = candidates[0];
   const r = t.getBoundingClientRect();
   return {{ path: pathFn(t), text: (t.innerText || '').trim(), x: r.left + r.width / 2, y: r.top + r.height / 2 }};
@@ -659,24 +850,17 @@ impl BossAdapter {
         if let Some(err) = trigger.get("error").and_then(Value::as_str) {
             return Err(KuraError::LayoutChanged(err.to_string()));
         }
-        if trigger
-            .get("text")
-            .and_then(Value::as_str)
-            .map(|t| t.contains(city))
-            .unwrap_or(false)
-        {
-            return Ok(());
-        }
         let tx = trigger.get("x").and_then(Value::as_f64).unwrap_or(0.0);
         let ty = trigger.get("y").and_then(Value::as_f64).unwrap_or(0.0);
         page.click(tx, ty, MouseButton::Left).await?;
 
         let find_city_in_dialog = |group: Option<&str>| {
-            let arg = json!({ "dialog": city_dialog, "city": city, "group": group });
+            let arg = json!({ "dialog": city_dialog, "city": target_norm, "group": group });
             async move {
                 page.evaluate_with_arg(
                     r#"args => {
   const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');
+  const norm = s => (s || '').replace(/[\s\uE000-\uF8FF]/g, '').replace(/市$/, '');
   const dialogs = [...document.querySelectorAll(args.dialog)].filter(vis);
   if (dialogs.length !== 1) return { status: 'bad_dialog', count: dialogs.length };
   const scope = dialogs[0];
@@ -688,7 +872,7 @@ impl BossAdapter {
     return { status: 'tab', x: r.left + r.width / 2, y: r.top + r.height / 2 };
   }
   const matches = [...scope.querySelectorAll('*')].filter(e =>
-    vis(e) && !e.children.length && (e.innerText || '').trim() === args.city);
+    vis(e) && !e.children.length && norm(e.innerText) === args.city);
   if (matches.length === 1) {
     const r = matches[0].getBoundingClientRect();
     const ka = matches[0].closest('[ka]')?.getAttribute('ka') || '';
@@ -733,8 +917,9 @@ impl BossAdapter {
         let ox = opt.get("x").and_then(Value::as_f64).unwrap_or(0.0);
         let oy = opt.get("y").and_then(Value::as_f64).unwrap_or(0.0);
         page.click(ox, oy, MouseButton::Left).await?;
-        self.gate(page, config).await?;
-        if self.current_city_is(page, config, city).await? {
+        if self.wait_city_applied(page, config, city).await? {
+            self.wait_results(page, config).await?;
+            self.record_city_receipt(&page.url().await?);
             return Ok(());
         }
         Err(KuraError::LayoutChanged(format!(
@@ -763,6 +948,12 @@ impl BossAdapter {
         let current = parse_query_map(url);
         let receipts = self.state.lock().unwrap().search_filter_receipts.clone();
         let mut changed = Vec::new();
+        if let Some(expected_city) = receipts.get("city") {
+            let actual_city = current.get("city").cloned().unwrap_or_default();
+            if &actual_city != expected_city {
+                changed.push("城市");
+            }
+        }
         for label in [
             "薪资待遇",
             "工作经验",
@@ -1754,14 +1945,24 @@ impl PlatformAdapter for BossAdapter {
             employment: employment.clone(),
         };
         let mut query_str = format!("query={}", percent_encode_strict(keyword));
+        let mut has_city_param = false;
         if let Some(prev) = self.state.lock().unwrap().recovery_search.clone() {
             if prev.context == ctx {
                 for (k, v) in prev.parameters {
+                    if k == "city" {
+                        has_city_param = true;
+                    }
                     query_str.push('&');
                     query_str.push_str(&percent_encode_strict(&k));
                     query_str.push('=');
                     query_str.push_str(&percent_encode_strict(&v));
                 }
+            }
+        }
+        if !has_city_param {
+            if let Some(code) = boss_city_code(&config.search.city) {
+                query_str.push_str("&city=");
+                query_str.push_str(code);
             }
         }
         {
@@ -1890,15 +2091,26 @@ impl PlatformAdapter for BossAdapter {
         canonical_job_url(&raw_url)?;
         page.goto(&raw_url).await?;
 
+        let desc_sel = default_selector("description", config);
         let deadline = Instant::now() + Duration::from_secs(config.browser.timeout_seconds as u64);
         loop {
             self.gate(page, config).await?;
             let ready = page
-                .evaluate(
-                    r#"(() => {
-  const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden');
-  return [...document.querySelectorAll('h1,h2,h3,h4,[role="heading"]')].some(e => vis(e) && (e.innerText || '').trim() === '职位描述');
-})()"#,
+                .evaluate_with_arg(
+                    r#"args => {
+  const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');
+  const hasDesc = [...document.querySelectorAll(args.descSel)].some(e => vis(e) && (e.innerText || '').trim().length > 0);
+  if (hasDesc) return true;
+  const isDescHeading = e => {
+    if (!vis(e)) return false;
+    const own = [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent || '').join('').trim();
+    if (own === '职位描述') return true;
+    const raw = (e.innerText || '').trim();
+    return raw === '职位描述' || /^职位描述(?:\s|$)/.test(raw);
+  };
+  return [...document.querySelectorAll('h1,h2,h3,h4,[role="heading"]')].some(isDescHeading);
+}"#,
+                    json!({ "descSel": desc_sel }),
                 )
                 .await?
                 .as_bool()
@@ -1925,11 +2137,18 @@ impl PlatformAdapter for BossAdapter {
             .evaluate_with_arg(
                 &format!(
                     r#"args => {{
-  const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden');
+  const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');
+  const isDescHeading = e => {{
+    if (!vis(e)) return false;
+    const own = [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent || '').join('').trim();
+    if (own === '职位描述') return true;
+    const raw = (e.innerText || '').trim();
+    return raw === '职位描述' || /^职位描述(?:\s|$)/.test(raw);
+  }};
   const sup = {BOSS_JOB_SUPPLEMENT_JS};
   const bodyText = document.body?.innerText || '';
-  const descs = [...document.querySelectorAll(args.descSel)].filter(vis);
-  const headings = [...document.querySelectorAll('h1,h2,h3,h4,[role="heading"]')].filter(e => vis(e) && (e.innerText || '').trim() === '职位描述');
+  const descs = [...document.querySelectorAll(args.descSel)].filter(e => vis(e) && (e.innerText || '').trim().length > 0);
+  const headings = [...document.querySelectorAll('h1,h2,h3,h4,[role="heading"]')].filter(isDescHeading);
   const description = descs.length ? (descs[0].innerText || '') : (headings.length === 1 ? (headings[0].parentElement?.innerText || '') : '');
   const benefits = sup([...document.querySelectorAll(args.benefitsSel)]);
   const tags = sup([...document.querySelectorAll(args.tagsSel)]);
@@ -1941,7 +2160,7 @@ impl PlatformAdapter for BossAdapter {
 }}"#
                 ),
                 json!({
-                    "descSel": default_selector("description", config),
+                    "descSel": desc_sel,
                     "benefitsSel": default_selector("detail_benefits", config),
                     "tagsSel": default_selector("detail_tags", config),
                     "salarySel": default_selector("detail_salary", config),

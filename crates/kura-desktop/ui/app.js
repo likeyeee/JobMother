@@ -28,6 +28,7 @@ import {
   formatEta,
   normalizeCard,
   normalizeConfig,
+  resolveOpenPreviewPlan,
   setRegistryFromPayload,
   visibleAccounts,
 } from "./modules/store.js";
@@ -584,35 +585,51 @@ async function loadLogs() {
   } catch (err) { toast(`加载日志失败：${errMsg(err)}`, "error"); }
 }
 
+function closePreview({ doRender = true } = {}) {
+  store.previewAccountId = null;
+  store.previewLoading = false;
+  syncPreviewViewport(true);
+  if (doRender) render();
+}
+
 async function navigatePreview(accountId, action, errPrefix) {
   store.previewLoading = true;
   render();
   syncPreviewViewport(true);
   try {
     await invoke("account_browser_navigate", { accountId, action });
+    if (store.previewAccountId !== accountId) return;
     store.previewLoading = false;
     syncPreviewViewport(true);
     await loadAccounts();
+    if (store.previewAccountId !== accountId) return;
     render();
     syncPreviewViewport(true);
   } catch (err) {
+    if (store.previewAccountId !== accountId) return;
     store.previewLoading = false;
     toast(`${errPrefix}：${errMsg(err)}`, "error");
     render();
   }
 }
 
-async function openPreview(accountId) {
+async function openPreview(accountId, { attachOnly = false } = {}) {
   store.activeView = "accounts";
   store.configDrawerAccountId = null;
   store.previewAccountId = accountId;
-  const action = store.accounts.get(accountId)?.loginState === "signed-out" ? "login" : "jobs";
-  await navigatePreview(accountId, action, "打开预览失败");
+  const card = store.accounts.get(accountId);
+  const plan = attachOnly ? { mode: "attach", action: null, navLocked: true } : resolveOpenPreviewPlan(card);
+  if (plan.mode === "attach") {
+    store.previewLoading = false;
+    render();
+    syncPreviewViewport(true);
+    return;
+  }
+  await navigatePreview(accountId, plan.action, "打开预览失败");
 }
 
 async function openConfigDrawer(accountId) {
-  store.previewAccountId = null;
-  syncPreviewViewport(true);
+  closePreview({ doRender: false });
   store.configDrawerAccountId = accountId;
   store.configDrawerTab = "filters";
   store.drawerAccordions = { platform: false, advanced: false };
@@ -635,8 +652,7 @@ async function openConfigDrawer(accountId) {
 
 async function switchView(view) {
   if (view !== "accounts" && store.previewAccountId) {
-    store.previewAccountId = null;
-    syncPreviewViewport(true);
+    closePreview({ doRender: false });
   }
   store.activeView = view;
   if (view === "presets" && !store.globalPresetDraft) await loadGlobalPreset();
@@ -962,9 +978,7 @@ appEl.addEventListener("click", async (ev) => {
   const target = ev.target;
   if (target.dataset?.modalClose && target.classList.contains("modal-backdrop")) return closeModal(target.dataset.modalClose);
   if (target.dataset?.closePreview !== undefined && target.classList.contains("drawer-backdrop")) {
-    store.previewAccountId = null;
-    syncPreviewViewport(true);
-    return render();
+    return closePreview();
   }
   if (target.dataset?.closeConfigDrawer !== undefined && target.classList.contains("drawer-backdrop")) {
     store.configDrawerAccountId = null;
@@ -1032,7 +1046,7 @@ appEl.addEventListener("click", async (ev) => {
   if (ds.confirmRemoveAccount) {
     try {
       await invoke("account_remove", { accountId: ds.confirmRemoveAccount });
-      if (store.previewAccountId === ds.confirmRemoveAccount) { store.previewAccountId = null; syncPreviewViewport(true); }
+      if (store.previewAccountId === ds.confirmRemoveAccount) closePreview({ doRender: false });
       store.removeAccountId = null;
       store.selectedIds.delete(ds.confirmRemoveAccount);
       toast("已移除账号");
@@ -1092,7 +1106,7 @@ appEl.addEventListener("click", async (ev) => {
     const selected = [...store.selectedIds].filter((id) => store.accounts.has(id));
     return checkAccountLogins(selected.length ? selected : null);
   }
-  if (ds.closePreview !== undefined) { store.previewAccountId = null; syncPreviewViewport(true); return render(); }
+  if (ds.closePreview !== undefined) return closePreview();
   if (ds.pvNav && store.previewAccountId) return navigatePreview(store.previewAccountId, ds.pvNav, "操作失败");
   if (ds.acctConfig) return openConfigDrawer(ds.acctConfig);
   if (ds.closeConfigDrawer !== undefined) { store.configDrawerAccountId = null; return render(); }
@@ -1321,7 +1335,8 @@ appEl.addEventListener("click", async (ev) => {
   if (ds.verifyJob) {
     await invoke("account_start", { accountId: ds.verifyAccount, mode: "verify", jobId: ds.verifyJob }).catch((e) => toast(`核对失败：${e}`, "error"));
     store.historyDetail = null;
-    return openPreview(ds.verifyAccount);
+    await loadAccounts();
+    return openPreview(ds.verifyAccount, { attachOnly: true });
   }
   if (ds.openJobUrl && ds.openJobAccount) {
     store.historyDetail = null;
@@ -1856,7 +1871,7 @@ window.addEventListener("keydown", (ev) => {
   }
   if (store.llmModelMenuOpen) { store.llmModelMenuOpen = false; return render(); }
   if (store.configDrawerAccountId) { store.configDrawerAccountId = null; return render(); }
-  if (store.previewAccountId) { store.previewAccountId = null; syncPreviewViewport(true); return render(); }
+  if (store.previewAccountId) return closePreview();
 });
 
 // Cross-process Win32 window picker drag gesture

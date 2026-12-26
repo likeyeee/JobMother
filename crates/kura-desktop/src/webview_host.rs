@@ -30,6 +30,12 @@ use url::Url;
 pub const MIN_VIEWPORT_DIM: f64 = 40.0;
 pub const BG_LOGICAL_WIDTH: f64 = 1024.0;
 pub const BG_LOGICAL_HEIGHT: f64 = 720.0;
+/// Off-screen child coordinates for `RunningBackground` WebView2 tabs.
+/// Kept within [-8000, -8000] logical px so even at 300% Windows DPI scaling (-24000 physical px)
+/// it stays safely inside Win32 16-bit signed `WM_MOVE` coordinates while remaining 100% clipped
+/// outside the parent client area (`SetIsVisible(true)` keeps live Chromium rendering unthrottled).
+pub const BG_PARK_X: f64 = -8000.0;
+pub const BG_PARK_Y: f64 = -8000.0;
 pub const UNTHROTTLE_BROWSER_ARGS: &str =
     "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
 
@@ -54,6 +60,19 @@ pub enum ParkingState {
     IdleHidden,
 }
 
+/// Deterministic window layout derived from [`ParkingState`] and clamped preview bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TabWindowLayout {
+    Hidden,
+    Shown {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        on_top: bool,
+    },
+}
+
 /// Compute exact parking state for one tab.
 pub fn compute_parking_state(
     is_account_active_tab: bool,
@@ -67,6 +86,39 @@ pub fn compute_parking_state(
         ParkingState::RunningBackground
     } else {
         ParkingState::IdleHidden
+    }
+}
+
+/// Pure layout resolver enforcing the off-screen invariant for background-running tabs.
+pub fn compute_tab_window_layout(
+    mode: ParkingState,
+    clamped: &ViewportBounds,
+) -> TabWindowLayout {
+    match mode {
+        ParkingState::IdleHidden => TabWindowLayout::Hidden,
+        ParkingState::RunningBackground => TabWindowLayout::Shown {
+            x: BG_PARK_X,
+            y: BG_PARK_Y,
+            width: clamped.width.max(BG_LOGICAL_WIDTH),
+            height: clamped.height.max(BG_LOGICAL_HEIGHT),
+            on_top: false,
+        },
+        ParkingState::Previewed => {
+            if clamped.visible
+                && clamped.width >= MIN_VIEWPORT_DIM
+                && clamped.height >= MIN_VIEWPORT_DIM
+            {
+                TabWindowLayout::Shown {
+                    x: clamped.x,
+                    y: clamped.y,
+                    width: clamped.width,
+                    height: clamped.height,
+                    on_top: true,
+                }
+            } else {
+                TabWindowLayout::Hidden
+            }
+        }
     }
 }
 
@@ -381,10 +433,6 @@ impl WebViewHost {
         }
     }
 
-    pub fn preview_account_id(&self) -> Option<String> {
-        self.lock().preview_account.clone()
-    }
-
     pub fn account_status_json(&self, account_id: &str) -> serde_json::Value {
         let g = self.lock();
         let is_preview =
@@ -566,46 +614,67 @@ impl WebViewHost {
                 None => viewport,
             };
 
-            // First park background/hidden tabs, then raise the previewed tab to top.
+            // First hide idle tabs and park background-running tabs strictly off-screen.
+            let mut has_previewed = false;
             for (tab_id, mode) in &plan {
+                if *mode == ParkingState::Previewed {
+                    has_previewed = true;
+                    continue;
+                }
                 let Some(wv) = app.get_webview(tab_id) else {
                     continue;
                 };
-                match mode {
-                    ParkingState::IdleHidden => {
+                match compute_tab_window_layout(*mode, &clamped) {
+                    TabWindowLayout::Hidden => {
                         let _ = wv.hide();
                     }
-                    ParkingState::RunningBackground => {
+                    TabWindowLayout::Shown {
+                        x,
+                        y,
+                        width,
+                        height,
+                        on_top,
+                    } => {
                         let _ = wv.set_bounds(Rect {
-                            position: Position::Logical(LogicalPosition { x: 0.0, y: 0.0 }),
-                            size: Size::Logical(LogicalSize {
-                                width: clamped.width.max(BG_LOGICAL_WIDTH),
-                                height: clamped.height.max(BG_LOGICAL_HEIGHT),
-                            }),
+                            position: Position::Logical(LogicalPosition { x, y }),
+                            size: Size::Logical(LogicalSize { width, height }),
                         });
                         let _ = wv.show();
-                        set_webview_z_order(&wv, false);
+                        set_webview_z_order(&wv, on_top);
                     }
-                    ParkingState::Previewed => {}
                 }
             }
-            for (tab_id, mode) in &plan {
-                if *mode != ParkingState::Previewed {
-                    continue;
-                }
-                if let Some(wv) = app.get_webview(tab_id) {
-                    let _ = wv.set_bounds(Rect {
-                        position: Position::Logical(LogicalPosition {
-                            x: clamped.x,
-                            y: clamped.y,
-                        }),
-                        size: Size::Logical(LogicalSize {
-                            width: clamped.width,
-                            height: clamped.height,
-                        }),
-                    });
-                    let _ = wv.show();
-                    set_webview_z_order(&wv, true);
+            // Keep `"ui"` cleanly above all background tabs before optionally raising the preview tab.
+            if let Some(ui_wv) = app.get_webview("ui") {
+                set_webview_z_order(&ui_wv, true);
+            }
+            if has_previewed {
+                for (tab_id, mode) in &plan {
+                    if *mode != ParkingState::Previewed {
+                        continue;
+                    }
+                    let Some(wv) = app.get_webview(tab_id) else {
+                        continue;
+                    };
+                    match compute_tab_window_layout(*mode, &clamped) {
+                        TabWindowLayout::Hidden => {
+                            let _ = wv.hide();
+                        }
+                        TabWindowLayout::Shown {
+                            x,
+                            y,
+                            width,
+                            height,
+                            on_top,
+                        } => {
+                            let _ = wv.set_bounds(Rect {
+                                position: Position::Logical(LogicalPosition { x, y }),
+                                size: Size::Logical(LogicalSize { width, height }),
+                            });
+                            let _ = wv.show();
+                            set_webview_z_order(&wv, on_top);
+                        }
+                    }
                 }
             }
         });
@@ -836,7 +905,8 @@ impl WebViewHost {
             builder = builder.initialization_script(CHROME_ENVIRONMENT_JS);
         }
 
-        let (pos, size) = if is_preview && viewport.visible {
+        let show_on_spawn = is_preview && viewport.visible;
+        let (pos, size) = if show_on_spawn {
             (
                 LogicalPosition::new(viewport.x, viewport.y),
                 LogicalSize::new(
@@ -846,7 +916,7 @@ impl WebViewHost {
             )
         } else {
             (
-                LogicalPosition::new(0.0, 0.0),
+                LogicalPosition::new(BG_PARK_X, BG_PARK_Y),
                 LogicalSize::new(BG_LOGICAL_WIDTH, BG_LOGICAL_HEIGHT),
             )
         };
@@ -856,6 +926,9 @@ impl WebViewHost {
         })?;
 
         enable_clipsiblings(&webview);
+        if !show_on_spawn {
+            set_webview_z_order(&webview, false);
+        }
         self.install_shortcut_hook(&webview);
         Ok(())
     }
@@ -1653,8 +1726,8 @@ fn set_webview_z_order(webview: &Webview, top: bool) {
     #[cfg(windows)]
     with_parent_hwnd(webview, move |hwnd| unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_BOTTOM, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOOWNERZORDER, SWP_NOSIZE,
+            SetWindowPos, HWND_BOTTOM, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+            SWP_NOSIZE,
         };
         let _ = SetWindowPos(
             hwnd,
@@ -1663,7 +1736,7 @@ fn set_webview_z_order(webview: &Webview, top: bool) {
             0,
             0,
             0,
-            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOSIZE,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOSIZE,
         );
     });
     #[cfg(not(windows))]
@@ -1700,19 +1773,10 @@ impl kura_browser::webview2_cdp::WebView2Host for AccountWebViewHost {
             .map_err(kura_types::KuraError::Browser)
     }
 
-    async fn set_viewport(&self, rect: kura_types::Rect) -> Result<(), kura_types::KuraError> {
-        if self.parent.preview_account_id().as_deref() == Some(self.account_id.as_str()) {
-            let _ = self.parent.set_preview_viewport(
-                Some(self.account_id.clone()),
-                ViewportBounds {
-                    visible: rect.width >= MIN_VIEWPORT_DIM && rect.height >= MIN_VIEWPORT_DIM,
-                    x: rect.x,
-                    y: rect.y,
-                    width: rect.width,
-                    height: rect.height,
-                },
-            );
-        }
+    async fn set_viewport(&self, _rect: kura_types::Rect) -> Result<(), kura_types::KuraError> {
+        // Preview drawer geometry is strictly owned by UI `account_preview_viewport` IPC;
+        // background delivery adapters must never mutate or re-show the on-screen preview rect.
+        self.parent.apply_all_states();
         Ok(())
     }
 
@@ -1727,8 +1791,9 @@ impl kura_browser::webview2_cdp::WebView2Host for AccountWebViewHost {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_viewport, compute_parking_state, is_valid_job_url, resolve_navigation_target,
-        NavTarget, ParkingState, ViewportBounds,
+        clamp_viewport, compute_parking_state, compute_tab_window_layout, is_valid_job_url,
+        resolve_navigation_target, NavTarget, ParkingState, TabWindowLayout, ViewportBounds,
+        BG_LOGICAL_HEIGHT, BG_LOGICAL_WIDTH,
     };
     use kura_types::{account_webview_prefix, Platform};
 
@@ -1820,6 +1885,53 @@ mod tests {
         assert_eq!(compute_parking_state(true, true, false, true), ParkingState::RunningBackground);
         assert_eq!(compute_parking_state(true, false, false, false), ParkingState::IdleHidden);
         assert_eq!(compute_parking_state(false, true, true, true), ParkingState::IdleHidden);
+    }
+
+    #[test]
+    fn tab_window_layout_parks_background_tabs_strictly_offscreen_and_clamps_preview() {
+        let vp = ViewportBounds {
+            visible: true,
+            x: 240.0,
+            y: 82.0,
+            width: 940.0,
+            height: 680.0,
+        };
+        // RunningBackground must NEVER intersect visible client area [0..win_w, 0..win_h]
+        for hidden_vp in [
+            ViewportBounds::default(),
+            ViewportBounds { visible: false, x: 240.0, y: 82.0, width: 940.0, height: 680.0 },
+            vp.clone(),
+        ] {
+            match compute_tab_window_layout(ParkingState::RunningBackground, &hidden_vp) {
+                TabWindowLayout::Shown { x, y, width, height, on_top } => {
+                    assert!(x + width < 0.0, "background tab must stay completely left of visible client area");
+                    assert!(y + height < 0.0, "background tab must stay completely above visible client area");
+                    assert!(width >= BG_LOGICAL_WIDTH && height >= BG_LOGICAL_HEIGHT);
+                    assert!(!on_top, "background tab must never request HWND_TOP");
+                }
+                TabWindowLayout::Hidden => panic!("RunningBackground must stay alive off-screen"),
+            }
+        }
+        // Previewed mounts at exact drawer slot on top
+        assert_eq!(
+            compute_tab_window_layout(ParkingState::Previewed, &vp),
+            TabWindowLayout::Shown {
+                x: 240.0,
+                y: 82.0,
+                width: 940.0,
+                height: 680.0,
+                on_top: true,
+            }
+        );
+        // Collapsed/invisible viewport hides previewed tab instead of leaking it on screen
+        assert_eq!(
+            compute_tab_window_layout(ParkingState::Previewed, &ViewportBounds::default()),
+            TabWindowLayout::Hidden
+        );
+        assert_eq!(
+            compute_tab_window_layout(ParkingState::IdleHidden, &vp),
+            TabWindowLayout::Hidden
+        );
     }
 
     #[test]

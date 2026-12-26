@@ -13,6 +13,7 @@ import {
   normalizeCard,
   normalizeCardStatus,
   normalizeLoginState,
+  resolveOpenPreviewPlan,
 } from "../modules/store.js";
 import { renderAccountsPage } from "../modules/accounts.js";
 import { renderPreviewDrawer } from "../modules/preview_drawer.js";
@@ -198,4 +199,51 @@ test("BOSS guard.rs probe script accurately detects logged-in homepage, jobs pag
     }),
     "verification",
   );
+});
+
+test("resolveOpenPreviewPlan attaches read-only when running/paused instead of triggering blocked navigate", () => {
+  // Running task -> attach directly, never navigate!
+  assert.deepEqual(
+    resolveOpenPreviewPlan({ active: true, paused: false, status: "running", loginState: "authenticated", browser: { tabs: [] } }),
+    { mode: "attach", action: null, navLocked: true },
+  );
+  // Paused task -> attach directly, never navigate!
+  assert.deepEqual(
+    resolveOpenPreviewPlan({ active: true, paused: true, status: "paused", loginState: "authenticated", browser: { tabs: [] } }),
+    { mode: "attach", action: null, navLocked: true },
+  );
+  // Idle with existing open tab -> attach directly without reloading
+  assert.deepEqual(
+    resolveOpenPreviewPlan({ active: false, paused: false, status: "idle", loginState: "authenticated", browser: { tabs: [{ id: "t1" }] } }),
+    { mode: "attach", action: null, navLocked: false },
+  );
+  // Idle signed-out with no tab -> navigate to login
+  assert.deepEqual(
+    resolveOpenPreviewPlan({ active: false, paused: false, status: "login_required", loginState: "signed-out", browser: { tabs: [] } }),
+    { mode: "navigate", action: "login", navLocked: false },
+  );
+  // Idle authenticated with no tab -> navigate to jobs
+  assert.deepEqual(
+    resolveOpenPreviewPlan({ active: false, paused: false, status: "idle", loginState: "authenticated", browser: { tabs: [] } }),
+    { mode: "navigate", action: "jobs", navLocked: false },
+  );
+
+  // Preview drawer during running task locks manual nav buttons and keeps 收起至后台 enabled
+  const store = createStore();
+  const runningCard = normalizeCard({
+    id: "boss-1",
+    alias: "BOSS直聘",
+    platform: "boss",
+    status: "running",
+    active: true,
+    loginState: "authenticated",
+  });
+  store.accounts.set("boss-1", runningCard);
+  store.previewAccountId = "boss-1";
+  const html = renderPreviewDrawer(store);
+  assert.ok(html.includes("投递中 · 实时监看"), "running preview should display live watch pill");
+  assert.ok(html.includes('data-pv-nav="jobs" disabled'), "manual jobs nav must be disabled while running");
+  assert.ok(html.includes('data-pv-nav="reload" disabled'), "manual reload must be disabled while running");
+  assert.ok(html.includes("data-close-preview"), "collapse button must remain available");
+  assert.ok(!/data-close-preview[^>]*disabled/.test(html), "collapse button must never be disabled");
 });

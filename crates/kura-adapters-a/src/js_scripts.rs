@@ -371,8 +371,15 @@ const readApproved = () => {
   const brandLinks = companyInfos.length === 1
     ? [...companyInfos[0].querySelectorAll('a')].filter(a => usable(a) && text(a)) : [];
   const companies = brandLinks.length === 1 ? [text(brandLinks[0])] : [];
-  const descriptions = [...document.querySelectorAll(descriptionSelector)].filter(usable);
-  const headings = [...document.querySelectorAll('h2,h3,h4')].filter(e => usable(e) && text(e) === '职位描述');
+  const descriptions = [...document.querySelectorAll(descriptionSelector)].filter(e => usable(e) && text(e));
+  const isDescHeading = e => {
+    if (!usable(e)) return false;
+    const own = [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent || '').join('').trim();
+    if (own === '职位描述') return true;
+    const raw = text(e);
+    return raw === '职位描述' || /^职位描述(?:\s|$)/.test(raw);
+  };
+  const headings = [...document.querySelectorAll('h2,h3,h4')].filter(isDescHeading);
   return {url: location.href, titles: [...new Set(titles)], companies,
     description: descriptions.length ? text(descriptions[0]) : headings.length === 1 ? text(headings[0].parentElement) : ''};
 };

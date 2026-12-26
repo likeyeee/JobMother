@@ -160,6 +160,29 @@ export function applyLoginStateToCard(card, nextLoginState) {
   return changed;
 }
 
+/**
+ * Pure preview-open decision:
+ * - Running or paused accounts ALWAYS attach read-only to the live viewport without calling
+ *   `account_browser_navigate` (which is blocked during active runs).
+ * - Idle accounts that already have an open tab also attach directly to avoid disrupting page state.
+ * - Idle accounts with no open tab navigate to `login` (when signed-out) or `jobs`.
+ */
+export function resolveOpenPreviewPlan(card) {
+  const isBusy = !!(card?.active || card?.paused || card?.status === "running" || card?.status === "paused" || card?.status === "cooldown");
+  if (isBusy) {
+    return { mode: "attach", action: null, navLocked: true };
+  }
+  const hasOpenTab = Array.isArray(card?.browser?.tabs) && card.browser.tabs.length > 0;
+  if (hasOpenTab) {
+    return { mode: "attach", action: null, navLocked: false };
+  }
+  return {
+    mode: "navigate",
+    action: card?.loginState === "signed-out" ? "login" : "jobs",
+    navLocked: false,
+  };
+}
+
 export function normalizeCard(raw) {
   const r = raw || {};
   const m = r.metrics || r.run || {};
