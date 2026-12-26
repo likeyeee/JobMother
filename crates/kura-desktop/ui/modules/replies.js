@@ -55,8 +55,8 @@ export function renderRepliesPage(store) {
                 <button type="button" class="contact-item ${c.job_id === selected?.job_id ? "selected" : ""}" data-reply-select="${esc(c.job_id)}" data-reply-acct="${esc(c.account_id || "")}">
                   <span class="avatar">${esc(initialOf(c))}</span>
                   <span class="contact-main">
-                    <strong>${esc(c.title)}</strong>
-                    <small data-mask><img class="inline-site-ico" src="${pm.icon}" alt="" width="12" height="12">${esc(c.account_alias || pm.short)} · ${esc(c.company)}</small>
+                    <strong data-tip-when="overflow">${esc(c.title)}</strong>
+                    <small data-mask data-tip-when="overflow"><img class="inline-site-ico" src="${pm.icon}" alt="" width="12" height="12">${esc(c.account_alias || pm.short)} · ${esc(c.company)}</small>
                   </span>
                   <span class="contact-meta"><time>${formatTime(c.updated_at).slice(0, 5)}</time></span>
                 </button>`;

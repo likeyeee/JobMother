@@ -35,6 +35,7 @@ import { normalizeHolidayMode, resolveHolidayState } from "./modules/holiday_cor
 import { createHolidayEngine } from "./modules/holidays/engine.js";
 import { NAV_ITEMS, renderSidebar, renderTitlebar } from "./modules/shell.js";
 import { patchAccountCard, renderAccountsPage } from "./modules/accounts.js";
+import { hideGlobalTooltip, initGlobalTooltip } from "./modules/tooltip.js";
 import { renderPreviewDrawer } from "./modules/preview_drawer.js";
 import { renderAccountConfigDrawer, renderGlobalPresetPage } from "./modules/strategy.js";
 import { filterDeliveries, renderHistoryDetailModal, renderHistoryPage } from "./modules/history.js";
@@ -788,6 +789,7 @@ function render() {
   ].join("");
 
   const flushCls = (store.activeView === "presets" || store.activeView === "settings") ? " main-area--flush" : "";
+  hideGlobalTooltip({ resetHandoff: true });
   appEl.innerHTML = `${renderTitlebar(store)}<div class="app-body">${renderSidebar(store)}<main class="main-area${flushCls}">${body}</main></div>${overlays}`;
   appEl.dataset.view = store.activeView;
   appEl.dataset.drawerId = store.configDrawerAccountId || "";
@@ -901,6 +903,7 @@ appEl.addEventListener("click", async (ev) => {
       await loadAccounts();
       return render();
     }
+    if (card.status === "login_required") return openPreview(card.id);
     store.sendConfirm = { mode: "single", accountIds: [card.id] };
     return render();
   }
@@ -1731,6 +1734,7 @@ async function handleAppEvent(ev) {
 }
 
 async function boot() {
+  initGlobalTooltip();
   applyTheme(store.themePref);
   applyPrivacy(store.privacyMasked);
   try { const r = await fetch("./data/regions.json"); if (r.ok) store.regions = await r.json(); } catch {}

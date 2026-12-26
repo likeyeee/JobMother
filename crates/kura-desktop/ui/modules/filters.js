@@ -30,7 +30,7 @@ export function renderTagPillsMarkup(fieldKey, values, disabled = false, scope =
     .map((v, i) => `
       <span class="tag-pill">
         <span>${esc(v)}</span>
-        ${disabled ? "" : `<button type="button" class="tag-x" data-tag-remove="${esc(fieldKey)}" data-tag-idx="${i}" data-scope="${scope}" aria-label="移除 ${esc(v)}">×</button>`}
+        ${disabled ? "" : `<button type="button" class="tag-x" data-tag-remove="${esc(fieldKey)}" data-tag-idx="${i}" data-scope="${scope}" data-tip="移除标签" aria-label="移除 ${esc(v)}">×</button>`}
       </span>`)
     .join("");
 }

@@ -47,7 +47,7 @@ export function renderModalShell({ name, titleId, title = "", subtitle = "", hea
   return `
     <div class="modal-backdrop" data-modal-close="${name}">
       <section class="modal ${modalClass}" role="dialog" aria-modal="true" aria-labelledby="${titleId}">
-        <button type="button" class="icon-btn modal-x" data-modal-close="${name}" aria-label="关闭">${icon("close", 18)}</button>
+        <button type="button" class="icon-btn modal-x" data-modal-close="${name}" data-tip="关闭弹窗" data-tip-kbd="Esc" aria-label="关闭">${icon("close", 18)}</button>
         <div class="modal-head">${head}</div>
         ${body ? `<div class="modal-body ${bodyClass}">${body}</div>` : ""}
         ${foot ? `<div class="modal-foot">${foot}</div>` : ""}
@@ -126,7 +126,7 @@ export function renderSettingsPage(store) {
       <div class="settings-content">
         <section class="split-section">
           <div class="split-meta">
-            <h2><span>AI 模型服务</span>${llm.configured || isOllama ? `<i class="meta-dot" title="已就绪" aria-hidden="true"></i>` : ""}</h2>
+            <h2><span>AI 模型服务</span>${llm.configured || isOllama ? `<i class="meta-dot" data-tip="AI 模型服务已就绪" aria-hidden="true"></i>` : ""}</h2>
             <p>兼容 OpenAI 接口协议，密钥仅存放在系统凭据库或本地配置。</p>
           </div>
           <div class="split-body">
@@ -146,7 +146,7 @@ export function renderSettingsPage(store) {
               </div>
               <div class="key-input-wrap ${isOllama ? "is-disabled" : ""}">
                 <input id="set-api-key" type="${store.llmKeyVisible && !isOllama ? "text" : "password"}" data-llm-key-input value="${isOllama ? "" : esc(store.llmKeyDraft || "")}" placeholder="${esc(keyPlaceholder)}" autocomplete="off" ${isOllama ? "disabled" : ""}>
-                <button type="button" class="inline-ico-btn" data-toggle-llm-key-vis aria-label="${store.llmKeyVisible ? "隐藏密钥" : "显示密钥"}" ${isOllama ? "disabled" : ""}>${icon(store.llmKeyVisible ? "eyeOff" : "eye", 14)}</button>
+                <button type="button" class="inline-ico-btn" data-toggle-llm-key-vis data-tip="${store.llmKeyVisible ? "隐藏密钥" : "显示密钥"}" aria-label="${store.llmKeyVisible ? "隐藏密钥" : "显示密钥"}" ${isOllama ? "disabled" : ""}>${icon(store.llmKeyVisible ? "eyeOff" : "eye", 14)}</button>
               </div>
             </div>
 
@@ -158,7 +158,7 @@ export function renderSettingsPage(store) {
               <div class="model-row">
                 <div class="model-combo" data-model-combo>
                   <input id="set-model" data-llm-field="model" value="${esc(currentModel)}" placeholder="例如 deepseek-chat" autocomplete="off">
-                  <button type="button" class="inline-ico-btn" data-toggle-model-menu aria-label="展开模型列表" aria-expanded="${store.llmModelMenuOpen ? "true" : "false"}">${icon("chevronDown", 14)}</button>
+                  <button type="button" class="inline-ico-btn" data-toggle-model-menu data-tip="${store.llmModelMenuOpen ? "收起模型列表" : "展开可用模型列表"}" aria-label="展开模型列表" aria-expanded="${store.llmModelMenuOpen ? "true" : "false"}">${icon("chevronDown", 14)}</button>
                   ${store.llmModelMenuOpen ? `
                     <div class="model-popover" role="listbox" aria-label="可用模型">
                       ${modelOpts.length
@@ -249,7 +249,7 @@ export function renderSettingsPage(store) {
               </div>
             </div>
             <div class="storage-block">
-              <div class="path-line"><code>${esc(store.dataDir || "./data")}</code><span class="portable-pill">便携模式</span></div>
+              <div class="path-line"><code data-tip-when="overflow">${esc(store.dataDir || "./data")}</code><span class="portable-pill">便携模式</span></div>
               <div class="storage-actions">
                 ${STORAGE_BUTTONS.map(([attr, ico, label]) => `<button type="button" class="btn-outline-sm" data-${attr}>${icon(ico, 13)} ${label}</button>`).join("")}
               </div>

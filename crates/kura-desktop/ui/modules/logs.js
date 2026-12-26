@@ -43,7 +43,7 @@ export function renderLogsPage(store) {
             return `
               <div class="log-row ${esc(l.level || "info")}">
                 <time class="num">${formatTime(l.time)}</time>
-                <span class="log-acct" data-mask><img src="${pm.icon}" alt="" width="13" height="13">${esc(l.account_alias || l.account_id || "-")}</span>
+                <span class="log-acct" data-mask data-tip-when="overflow"><img src="${pm.icon}" alt="" width="13" height="13">${esc(l.account_alias || l.account_id || "-")}</span>
                 <span class="log-kind">${esc(l.kind || "info")}</span>
                 <span class="log-msg">${esc(l.message || "")}</span>
               </div>`;

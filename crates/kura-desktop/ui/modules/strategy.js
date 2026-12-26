@@ -210,7 +210,7 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
                 </select>
                 ${renderUnitInput({ cls: "sm", attrs: `min="1" max="2000" data-strat-batch-id="${esc(b.id)}" data-batch-key="quantity" data-scope="${scope}"`, value: b.quantity, unit: "次", dis })}
                 ${renderUnitInput({ cls: "sm", attrs: `min="0" max="1440" data-strat-batch-id="${esc(b.id)}" data-batch-key="rest_minutes" data-scope="${scope}"`, value: b.rest_minutes, unit: "分休", dis })}
-                <button type="button" class="icon-btn sm" data-strat-batch-del="${esc(b.id)}" data-scope="${scope}" ${dis}>${icon("trash", 14)}</button>
+                <button type="button" class="icon-btn sm" data-strat-batch-del="${esc(b.id)}" data-scope="${scope}" data-tip="删除此排程时间段" data-tip-tone="danger" aria-label="删除此排程时间段" ${dis}>${icon("trash", 14)}</button>
               </div>`).join("")}
           </div>` : `<div class="empty-state small"><p>暂未配置排程批次，点击右上角添加时间段。</p></div>`}
       </div>`;
@@ -245,7 +245,7 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
         ${[["title", "职位"], ["company", "公司"], ["city", "城市"], ["recruiter", "招聘者"]]
           .map(([v, l]) => `<button type="button" class="var-chip" data-strat-var="{${v}}" data-scope="${scope}" ${dis}>${l}</button>`).join("")}
       </div>
-      <div class="template-line" data-strat-preview data-scope="${scope}">预览：${esc(renderTemplatePreview(msg.template, { city: cfg.search.city }))}</div>`
+      <div class="template-line" data-strat-preview data-scope="${scope}" data-tip-when="overflow">预览：${esc(renderTemplatePreview(msg.template, { city: cfg.search.city }))}</div>`
     : mode === "ai"
       ? `<div class="greeting-input-wrap" data-holiday-input data-holiday-ledge="top"><textarea rows="2" class="subtle-textarea" data-strat-instructions data-scope="${scope}" placeholder="可选：补充 AI 招呼重点与语气要求（如简洁务实、突出架构经验）" ${dis}>${esc(msg.instructions || "")}</textarea></div>`
       : "";
@@ -434,7 +434,7 @@ export function renderAccountConfigDrawer(store) {
             </div>
             <p>${esc(pm.name)} · ${locked ? "运行中，停止或暂停后可编辑覆盖项" : "修改仅覆盖此账号，不影响其他账号"}</p>
           </div>
-          <button type="button" class="icon-btn" data-close-config-drawer aria-label="关闭">${icon("close", 18)}</button>
+          <button type="button" class="icon-btn" data-close-config-drawer data-tip="关闭配置抽屉" data-tip-kbd="Esc" aria-label="关闭">${icon("close", 18)}</button>
         </div>
         <div class="cd-tabs">
           ${renderSubTabs(sub, "cd-sub", [["filters", "筛选与招呼"], ["resume", "简历"], ["schedule", "排程"]])}

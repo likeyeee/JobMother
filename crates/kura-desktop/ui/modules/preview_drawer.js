@@ -21,19 +21,19 @@ export function renderPreviewDrawer(store) {
     <div class="drawer-backdrop soft" data-close-preview>
       <aside class="preview-drawer" role="dialog" aria-modal="true" aria-label="实时视口预览">
         <div class="pv-bar">
-          <div class="pv-ident" title="${esc(tab?.url || pm.jobsUrl)}">
+          <div class="pv-ident" data-tip="${esc(tab?.url || pm.jobsUrl)}" data-tip-side="top">
             <img src="${pm.icon}" alt="" width="18" height="18">
             <strong data-mask>${esc(card.alias)}</strong>
             <span class="ac-pill ${pill.tone}" data-pv-login-pill>${pill.label}</span>
           </div>
           <div class="pv-actions">
-            <button type="button" class="btn sm" data-pv-check-login="${esc(card.id)}" ${checking ? "disabled" : ""} title="立即检测当前网页登录状态">
+            <button type="button" class="btn sm" data-pv-check-login="${esc(card.id)}" ${checking ? "disabled" : ""} data-tip="立即检测当前网页登录状态" data-tip-side="top">
               ${icon(checking ? "reload" : "shield", 13, checking ? "spin" : "")} ${checking ? "检测中…" : "检测状态"}
             </button>
             <button type="button" class="btn sm ${card.loginState === "signed-out" ? "primary" : ""}" data-pv-nav="login">${icon("qr", 13)} 扫码登录</button>
             <button type="button" class="btn sm ${isLoggedIn ? "primary" : ""}" data-pv-nav="jobs">${icon("search", 13)} 职位搜索</button>
-            <button type="button" class="icon-btn sm bordered" data-pv-nav="reload" title="刷新网页">${icon("reload", 13)}</button>
-            <button type="button" class="btn sm" data-close-preview title="收起预览，后台任务继续运行">${icon("collapse", 13)} 收起至后台</button>
+            <button type="button" class="icon-btn sm bordered" data-pv-nav="reload" data-tip="刷新当前网页" data-tip-side="top" aria-label="刷新当前网页">${icon("reload", 13)}</button>
+            <button type="button" class="btn sm" data-close-preview data-tip="收起预览，后台任务继续运行" data-tip-side="top">${icon("collapse", 13)} 收起至后台</button>
           </div>
         </div>
         <div class="pv-slot" data-preview-viewport>

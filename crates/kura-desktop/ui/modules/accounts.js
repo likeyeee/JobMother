@@ -1,6 +1,7 @@
 import { PLATFORMS, PLATFORM_MAP, esc } from "./constants.js";
 import { icon } from "./icons.js";
 import { countActiveAccounts, formatElapsed, formatEta, visibleAccounts } from "./store.js";
+import { refreshGlobalTooltip } from "./tooltip.js";
 
 const CARD_STATUS_META = {
   running: { label: "运行中", tone: "ok" },
@@ -16,6 +17,19 @@ const SEGMENTS = 24;
 const cardLastText = (c) => c.lastJobTitle || c.lastNote || "待启动任务";
 const cardRatioText = (c) => `${c.sent} / ${c.target || "-"}`;
 
+export function toggleActionMeta(card) {
+  if (card?.active && !card?.paused) {
+    return { icon: "pause", tip: "暂停投递任务", tone: "", active: true };
+  }
+  if (card?.paused) {
+    return { icon: "play", tip: "继续投递任务", tone: "", active: false };
+  }
+  if (card?.status === "login_required") {
+    return { icon: "play", tip: "需先登录 · 点击打开扫码视口", tone: "warn", active: false };
+  }
+  return { icon: "play", tip: "开始自动投递", tone: "", active: false };
+}
+
 function renderSegBar(pct, status) {
   const filled = Math.round((Math.max(0, Math.min(100, pct)) / 100) * SEGMENTS);
   const cls = status === "danger" || status === "needs_attention" ? "is-danger" : status === "paused" ? "is-paused" : status === "cooldown" ? "is-info" : "";
@@ -28,27 +42,28 @@ function renderCardHtml(card, selected, previewOpen, checking = false) {
   const pm = PLATFORM_MAP[card.platform] || PLATFORM_MAP.boss;
   const sm = CARD_STATUS_META[card.status] || CARD_STATUS_META.idle;
   const ovCount = card.overrideKeys?.length || 0;
-  const isRunning = card.active && !card.paused;
+  const toggle = toggleActionMeta(card);
   const lastTxt = cardLastText(card);
+  const subtitleTxt = `${card.note || pm.name}${ovCount ? ` · ${ovCount}项覆盖` : ""}`;
   const actions = [
-    ["acct-toggle", isRunning ? "pause" : "play", isRunning ? "暂停投递" : "开始/继续投递", isRunning ? "is-active" : "", false],
-    ["acct-preview", "monitor", "打开实时视口预览", previewOpen ? "is-preview" : "", false],
-    ["acct-check-login", checking ? "reload" : "shield", checking ? "正在检测登录状态…" : "检测账号登录状态", checking ? "is-active" : "", checking],
-    ["acct-config", "sliders", "独立投递配置", "", false],
-    ["acct-logs", "terminal", "查看单号运行日志", "", false],
-    ["acct-remove", "trash", "移除账号", "danger", false],
+    ["acct-toggle", toggle.icon, toggle.tip, toggle.active ? "is-active" : "", false, toggle.tone],
+    ["acct-preview", "monitor", "打开实时网页视口（扫码 / 查看现场）", previewOpen ? "is-preview" : "", false, ""],
+    ["acct-check-login", checking ? "reload" : "shield", checking ? "正在检测登录状态…" : "检测账号登录状态", checking ? "is-active" : "", checking, ""],
+    ["acct-config", "sliders", "当前账号独立投递策略（覆盖全局模板）", "", false, ""],
+    ["acct-logs", "terminal", "查看该账号运行日志", "", false, ""],
+    ["acct-remove", "trash", "移除该账号及隔离缓存", "danger", false, "danger"],
   ];
 
   return `
     <article class="acct-card status-${esc(card.status)} ${previewOpen ? "is-previewed" : ""}" data-account-card="${esc(card.id)}">
       <div class="ac-head">
-        <label class="ac-check" title="勾选此账号用于批量操作">
+        <label class="ac-check" data-tip="勾选此账号用于批量操作">
           <input type="checkbox" data-select-account="${esc(card.id)}" ${selected ? "checked" : ""}>
         </label>
         <img class="ac-logo" src="${pm.icon}" alt="" width="24" height="24">
         <div class="ac-ident">
-          <strong data-mask title="${esc(card.alias)}">${esc(card.alias)}</strong>
-          <small data-mask>${esc(card.note || pm.name)}${ovCount ? ` · ${ovCount}项覆盖` : ""}</small>
+          <strong data-mask data-tip="${esc(card.alias)}" data-tip-when="overflow">${esc(card.alias)}</strong>
+          <small data-mask data-tip="${esc(subtitleTxt)}" data-tip-when="overflow">${esc(subtitleTxt)}</small>
         </div>
         <span class="ac-pill ${sm.tone}" data-slot="pill">${sm.label}</span>
       </div>
@@ -66,12 +81,12 @@ function renderCardHtml(card, selected, previewOpen, checking = false) {
       <ul class="ac-metrics">
         <li><span class="ac-dot"></span><span>已扫描岗位</span><strong class="num" data-slot="scanned">${card.scanned}</strong></li>
         <li><span class="ac-dot ok"></span><span>匹配并送达</span><strong class="num" data-slot="matchedSent">${card.matched} / ${card.sent}</strong></li>
-        <li class="ac-last"><span class="ac-dot subtle"></span><span data-slot="last" data-mask title="${esc(card.lastJobTitle || card.lastNote || "")}">${esc(lastTxt)}</span></li>
+        <li class="ac-last"><span class="ac-dot subtle"></span><span data-slot="last" data-mask data-tip="${esc(lastTxt)}" data-tip-when="overflow">${esc(lastTxt)}</span></li>
       </ul>
       <div class="ac-foot">
-        <span class="ac-runtime num" title="运行时长">${icon("clock", 13)} <span data-slot="runtime">${formatElapsed(card.startedAt)}</span></span>
+        <span class="ac-runtime num" data-tip="本次任务累计运行时长">${icon("clock", 13)} <span data-slot="runtime">${formatElapsed(card.startedAt)}</span></span>
         <div class="ac-actions">
-          ${actions.map(([attr, ico, title, cls, spin]) => `<button type="button" class="ac-icon-btn ${cls}" data-${attr}="${esc(card.id)}" title="${title}" ${spin ? "disabled" : ""}>${icon(ico, 14, spin ? "spin" : "")}</button>`).join("")}
+          ${actions.map(([attr, ico, tip, cls, spin, tone]) => `<button type="button" class="ac-icon-btn ${cls}" data-${attr}="${esc(card.id)}" data-tip="${esc(tip)}" ${tone ? `data-tip-tone="${tone}"` : ""} aria-label="${esc(tip)}" ${spin ? "disabled" : ""}>${icon(ico, 14, spin ? "spin" : "")}</button>`).join("")}
         </div>
       </div>
     </article>`;
@@ -95,16 +110,20 @@ export function patchAccountCard(cardEl, card, previewOpen) {
   setText("matchedSent", `${card.matched} / ${card.sent}`);
   const lastTxt = cardLastText(card);
   const last = setText("last", lastTxt);
-  if (last) last.title = lastTxt;
+  if (last) last.dataset.tip = lastTxt;
   setText("runtime", formatElapsed(card.startedAt));
 
   const toggleBtn = cardEl.querySelector("[data-acct-toggle]");
   if (toggleBtn) {
-    const isRunning = card.active && !card.paused;
-    toggleBtn.classList.toggle("is-active", isRunning);
-    toggleBtn.title = isRunning ? "暂停投递" : "开始/继续投递";
-    toggleBtn.innerHTML = icon(isRunning ? "pause" : "play", 14);
+    const toggle = toggleActionMeta(card);
+    toggleBtn.classList.toggle("is-active", toggle.active);
+    toggleBtn.dataset.tip = toggle.tip;
+    if (toggle.tone) toggleBtn.dataset.tipTone = toggle.tone;
+    else delete toggleBtn.dataset.tipTone;
+    toggleBtn.setAttribute("aria-label", toggle.tip);
+    toggleBtn.innerHTML = icon(toggle.icon, 14);
   }
+  refreshGlobalTooltip();
 }
 
 export function renderAccountsPage(store) {
@@ -144,13 +163,13 @@ export function renderAccountsPage(store) {
               <button type="button" class="btn sm" data-batch-action="pause">${icon("pause", 13)} 批量暂停</button>
               <button type="button" class="btn sm danger" data-batch-action="stop">${icon("stop", 12)} 停止</button>
             </div>` : ""}
-          <button type="button" class="btn sm ${store.privacyMasked ? "is-on" : ""}" data-toggle-privacy title="隐私遮罩">
+          <button type="button" class="btn sm ${store.privacyMasked ? "is-on" : ""}" data-toggle-privacy data-tip="${store.privacyMasked ? "关闭隐私遮罩" : "开启隐私遮罩（隐藏账号与联系方式）"}">
             ${icon(store.privacyMasked ? "eyeOff" : "eye", 14)}<span>遮罩</span>
           </button>
-          <button type="button" class="btn sm" data-check-login-all ${store.checkingAllLogins || store.accounts.size === 0 ? "disabled" : ""} title="${selectedCount > 0 ? "检测已选账号的登录状态" : "检测全部账号的登录状态"}">
+          <button type="button" class="btn sm" data-check-login-all ${store.checkingAllLogins || store.accounts.size === 0 ? "disabled" : ""} data-tip="${selectedCount > 0 ? "检测已选账号登录状态" : "检测全部账号登录状态"}">
             ${icon(store.checkingAllLogins ? "reload" : "shield", 14, store.checkingAllLogins ? "spin" : "")}<span>${store.checkingAllLogins ? "检测中…" : "检测状态"}</span>
           </button>
-          <button type="button" class="btn sm picker-btn ${store.pickerActive ? "is-picking" : ""}" data-window-picker title="拖拽吸取浏览器登录态" aria-label="拖拽吸取浏览器登录态">
+          <button type="button" class="btn sm picker-btn ${store.pickerActive ? "is-picking" : ""}" data-window-picker data-tip="按住拖拽吸取 Chrome / Edge 登录态" aria-label="按住拖拽吸取 Chrome / Edge 登录态">
             ${icon("handPointer", 15)}<span>吸取登录</span>
           </button>
           <button type="button" class="btn sm primary" data-open-add-account>
