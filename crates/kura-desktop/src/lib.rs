@@ -39,7 +39,7 @@ use tauri::webview::{WebviewBuilder, WebviewWindowBuilder};
 use tauri::window::WindowBuilder;
 use tauri::{
     AppHandle, DragDropEvent, LogicalPosition, LogicalSize, Manager, PhysicalPosition, Position,
-    Rect, Size, Webview, WebviewEvent, WebviewUrl, Window, WindowEvent,
+    Rect, Size, Webview, WebviewUrl, Window, WindowEvent,
 };
 use webview_host::WebViewHost;
 
@@ -57,6 +57,23 @@ fn fit_ui_webview(win: &Window, ui: &Webview) {
             size: Size::Physical(inner),
         });
     }
+}
+
+/// Ensure WebView2's native external file drag-and-drop stays enabled on `"ui"` so Windows OLE
+/// accepts dragged files (`+ Copy`) and delivers `DataTransfer.files` directly to HTML5 drop.
+fn enable_external_drop(ui: &Webview) {
+    #[cfg(windows)]
+    {
+        let _ = ui.with_webview(|pw| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller4;
+            use windows::core::Interface;
+            if let Ok(c4) = pw.controller().cast::<ICoreWebView2Controller4>() {
+                let _ = c4.SetAllowExternalDrop(true);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = ui;
 }
 
 fn finish_splashscreen(app: &AppHandle) {
@@ -77,6 +94,7 @@ fn finish_splashscreen(app: &AppHandle) {
             let _ = main_win.set_focus();
             if let Some(ui) = handle.get_webview("ui") {
                 fit_ui_webview(&main_win, &ui);
+                enable_external_drop(&ui);
             }
         }
         if let Some(state) = handle.try_state::<AppState>() {
@@ -231,18 +249,22 @@ pub fn run() {
             }
             let main_win = win_builder.build()?;
 
-            // Pin UI WebView2 profile under `./data/ui-webview` and enable WS_CLIPSIBLINGS.
+            // Pin UI WebView2 profile under `./data/ui-webview`, enable WS_CLIPSIBLINGS, and
+            // disable wry's one-shot OLE drag-drop override (which forces SetAllowExternalDrop(false)
+            // and causes Windows to show the prohibited cursor on hidden/async child HWNDs).
             let ui_view = main_win.add_child(
                 WebviewBuilder::new("ui", WebviewUrl::App("index.html".into()))
                     .data_directory(ui_webview_dir)
+                    .disable_drag_drop_handler()
                     .auto_resize(),
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(init_w, init_h),
             )?;
             fit_ui_webview(&main_win, &ui_view);
             webview_host::enable_clipsiblings(&ui_view);
+            enable_external_drop(&ui_view);
 
-            // Native drag-and-drop bridge on both the `"ui"` child webview and `main` window.
+            // Secondary native drag-drop bridge for outer `main` window borders.
             fn forward_drag_drop(
                 app: &AppHandle,
                 win: &Window,
@@ -281,14 +303,6 @@ pub fn run() {
                 );
             }
             let dnd_last_over = Arc::new(Mutex::new(None::<Instant>));
-            let dnd_app = app_handle.clone();
-            let dnd_win = main_win.clone();
-            let dnd_lo_ui = dnd_last_over.clone();
-            ui_view.on_webview_event(move |event| {
-                if let WebviewEvent::DragDrop(dd) = event {
-                    forward_drag_drop(&dnd_app, &dnd_win, &dnd_lo_ui, dd);
-                }
-            });
 
             let spotlight = SpotlightRouter::new(SpotlightWindow::new(
                 app_handle.clone(),
@@ -462,4 +476,21 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running JobMother");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ui_webview_uses_native_external_drop_instead_of_wry_override() {
+        let src = include_str!("lib.rs");
+        let code_only = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            code_only.contains(".disable_drag_drop_handler()"),
+            "ui child webview must disable wry's broken OLE drag-drop override so Windows does not show prohibited cursor"
+        );
+        assert!(
+            code_only.contains("SetAllowExternalDrop(true)"),
+            "ui child webview must explicitly ensure WebView2 AllowExternalDrop stays enabled"
+        );
+    }
 }

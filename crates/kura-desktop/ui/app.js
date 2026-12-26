@@ -46,7 +46,9 @@ import {
   buildResumeDraft,
   classifyDropPaths,
   fileBaseName,
+  hasDraggedFiles,
   isDuplicateDrop,
+  isHtml5FileDragAllowed,
   isResumeDraftDirty,
   makeDropStamp,
   pickSupportedResumePath,
@@ -86,6 +88,7 @@ let previewObserver = null;
 let lastPreviewKey = "";
 let settingsFlashTimer = 0;
 let draggedPaths = [];
+let html5DragDepth = 0;
 let lastResumeDrop = null;
 let presetSaveFlashTimer = 0;
 let holidaySyncToken = 0;
@@ -320,18 +323,6 @@ async function handleNativeFileDrag(payload) {
     draggedPaths = [];
     clearDropzoneStates();
   }
-}
-
-function isHtml5FileAllowed(dt) {
-  const files = [...(dt?.files || [])];
-  if (files.length) return files.some((f) => RESUME_EXT_RE.test(f.name || ""));
-  const items = [...(dt?.items || [])];
-  if (!items.length) return true;
-  return items.some((it) => {
-    if (it.kind !== "file") return false;
-    const t = String(it.type || "").toLowerCase();
-    return !t || t === "application/pdf" || t === "text/plain" || t === "text/markdown" || t.includes("wordprocessingml") || t.includes("msword");
-  });
 }
 
 async function saveDirtyResume(scope) {
@@ -2044,28 +2035,44 @@ async function boot() {
   }, 1000);
 
   window.addEventListener("resize", () => syncPreviewViewport(false));
-  window.addEventListener("dragover", (ev) => ev.preventDefault());
-  window.addEventListener("drop", (ev) => { ev.preventDefault(); clearDropzoneStates(); });
 
-  const handleHtml5Drag = (ev) => {
-    const dz = resolveActiveResumeDropzone();
-    if (!dz) return ev.type === "dragover" ? clearDropzoneStates() : undefined;
+  const applyHtml5FileDrag = (ev) => {
+    if (!hasDraggedFiles(ev.dataTransfer)) return;
     ev.preventDefault();
-    if (ev.type === "dragover" && ev.dataTransfer) ev.dataTransfer.dropEffect = dz.dataset.locked === "1" ? "none" : "copy";
-    setDropzoneState(dz, dz.dataset.locked === "1" ? "locked" : (isHtml5FileAllowed(ev.dataTransfer) ? "valid" : "invalid"));
-  };
-  appEl.addEventListener("dragenter", handleHtml5Drag);
-  appEl.addEventListener("dragover", handleHtml5Drag);
-  appEl.addEventListener("dragleave", (ev) => {
-    if (ev.relatedTarget && appEl.contains(ev.relatedTarget)) return;
-    clearDropzoneStates();
-  });
-  appEl.addEventListener("drop", async (ev) => {
     const dz = resolveActiveResumeDropzone();
-    if (!dz) return;
+    if (!dz) {
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "none";
+      clearDropzoneStates();
+      return;
+    }
+    const locked = dz.dataset.locked === "1";
+    const allowed = !locked && isHtml5FileDragAllowed(ev.dataTransfer);
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = allowed ? "copy" : "none";
+    setDropzoneState(dz, locked ? "locked" : (allowed ? "valid" : "invalid"));
+  };
+  window.addEventListener("dragenter", (ev) => {
+    if (!hasDraggedFiles(ev.dataTransfer)) return;
+    html5DragDepth++;
+    applyHtml5FileDrag(ev);
+  }, true);
+  window.addEventListener("dragover", applyHtml5FileDrag, true);
+  window.addEventListener("dragleave", (ev) => {
+    if (html5DragDepth > 0) html5DragDepth--;
+    const leftViewport = ev.clientX <= 0 || ev.clientY <= 0
+      || ev.clientX >= window.innerWidth || ev.clientY >= window.innerHeight;
+    if (html5DragDepth <= 0 || leftViewport) {
+      html5DragDepth = 0;
+      clearDropzoneStates();
+    }
+  }, true);
+  window.addEventListener("drop", async (ev) => {
+    if (!hasDraggedFiles(ev.dataTransfer)) return;
     ev.preventDefault();
     ev.stopPropagation();
+    html5DragDepth = 0;
+    const dz = resolveActiveResumeDropzone();
     clearDropzoneStates();
+    if (!dz) return;
     if (dz.dataset.locked === "1") return toast("请先停止或暂停该账号任务，再拖入导入简历", "warn");
     const files = [...(ev.dataTransfer?.files || [])];
     if (!files.length) return;
@@ -2075,11 +2082,16 @@ async function boot() {
     if (isDuplicateDrop(lastResumeDrop, stampKey, Date.now())) return;
     lastResumeDrop = makeDropStamp(stampKey, Date.now());
     await importResumeFromFile(dz.dataset.scope || "global", picked, dz);
-  });
+  }, true);
 
   document.addEventListener("visibilitychange", () => syncHolidayState());
   window.addEventListener("focus", () => { store.windowFocused = true; syncHolidayState(); });
-  window.addEventListener("blur", () => { store.windowFocused = false; syncHolidayState(); });
+  window.addEventListener("blur", () => {
+    store.windowFocused = false;
+    html5DragDepth = 0;
+    clearDropzoneStates();
+    syncHolidayState();
+  });
   reducedMotionQuery?.addEventListener?.("change", () => syncHolidayState());
 
   await syncHolidayState({ forceRender: false });

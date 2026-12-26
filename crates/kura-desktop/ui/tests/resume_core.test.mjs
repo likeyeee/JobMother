@@ -8,7 +8,9 @@ import {
   buildResumeDraft,
   classifyDropPaths,
   fileExtBadge,
+  hasDraggedFiles,
   isDuplicateDrop,
+  isHtml5FileDragAllowed,
   isResumeDraftDirty,
   makeDropStamp,
   pickSupportedResumePath,
@@ -180,4 +182,27 @@ test("rendered Default Resume view eliminates redundant save buttons, folds raw 
   // Analyzing state renders skeleton loading
   baseStore.resumeUi.global.analyzing = true;
   assert.ok(renderGlobalPresetPage(baseStore).includes("persona-skeleton"));
+});
+
+test("HTML5 file drag predicate accepts Windows PDF/MD/DOCX MIME variants and ignores text selection drags", () => {
+  // Plain text selection drags must NEVER be hijacked
+  assert.equal(hasDraggedFiles({ types: ["text/plain"], items: [{ kind: "string", type: "text/plain" }], files: [] }), false);
+  assert.equal(isHtml5FileDragAllowed({ types: ["text/plain"], items: [{ kind: "string", type: "text/plain" }], files: [] }), false);
+
+  // Chromium hides filenames during dragenter/dragover; Windows MIME variants for PDF/MD/DOCX must allow +Copy
+  for (const mime of ["application/pdf", "application/x-pdf", "application/octet-stream", "", "text/markdown", "text/plain"]) {
+    assert.equal(
+      isHtml5FileDragAllowed({ types: ["Files"], items: [{ kind: "file", type: mime }], files: [] }),
+      true,
+      `MIME "${mime}" must be allowed during dragover`,
+    );
+  }
+  // Obvious media files rejected on hover
+  assert.equal(
+    isHtml5FileDragAllowed({ types: ["Files"], items: [{ kind: "file", type: "image/png" }], files: [] }),
+    false,
+  );
+  // Real File objects on drop strictly enforce extensions
+  assert.equal(isHtml5FileDragAllowed({ files: [{ name: "陈嘉树_AI应用开发.pdf" }] }), true);
+  assert.equal(isHtml5FileDragAllowed({ files: [{ name: "photo.jpg" }] }), false);
 });

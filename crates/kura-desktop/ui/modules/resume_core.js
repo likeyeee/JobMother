@@ -179,3 +179,37 @@ export function validateResumeSavePayload(draft, doc) {
 export function shouldShowRawEditor(doc, expanded) {
   return !doc || !!expanded;
 }
+
+const NON_DOCUMENT_MIME_RE = /^(image|video|audio|font)\//i;
+
+export function hasDraggedFiles(dt) {
+  if (!dt) return false;
+  if (dt.files && dt.files.length > 0) return true;
+  if (dt.items && dt.items.length > 0) {
+    for (const item of dt.items) {
+      if (item?.kind === "file") return true;
+    }
+  }
+  if (dt.types && dt.types.length > 0) {
+    for (const t of dt.types) {
+      if (t === "Files" || t === "application/x-moz-file") return true;
+    }
+  }
+  return false;
+}
+
+export function isHtml5FileDragAllowed(dt) {
+  if (!hasDraggedFiles(dt)) return false;
+  const files = [...(dt?.files || [])];
+  if (files.length > 0) {
+    return files.some((f) => RESUME_EXT_RE.test(f?.name || ""));
+  }
+  const fileItems = [...(dt?.items || [])].filter((it) => it?.kind === "file");
+  if (!fileItems.length) return true;
+  // During dragenter/dragover Chromium hides filenames and Windows may map PDF/MD to
+  // application/x-pdf, application/octet-stream, or empty MIME; reject only obvious media types.
+  return fileItems.some((it) => {
+    const t = String(it.type || "").trim();
+    return !t || !NON_DOCUMENT_MIME_RE.test(t);
+  });
+}
