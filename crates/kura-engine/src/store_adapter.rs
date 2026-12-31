@@ -2,6 +2,7 @@
 
 use crate::auto_reply::AutoReplyStore;
 use crate::control::ControlBackend;
+use crate::event_hub::EventHub;
 use crate::replies::{ReplyRecord, ReplyStore};
 use crate::scheduler::{RunSummary, ScheduleStore, ScheduledBatchRecord};
 use kura_storage::store::{RunPatch, ScheduledBatchRow};
@@ -14,11 +15,22 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct StorageBackend {
     store: Arc<Store>,
+    events: Option<EventHub>,
 }
 
 impl StorageBackend {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+        Self {
+            store,
+            events: None,
+        }
+    }
+
+    pub(crate) fn with_events(store: Arc<Store>, events: EventHub) -> Self {
+        Self {
+            store,
+            events: Some(events),
+        }
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -80,13 +92,37 @@ impl ControlBackend for StorageBackend {
     }
 
     fn set_run_status(&self, run_id: &str, status: &str) -> Result<(), KuraError> {
+        let prior = if self.events.is_some() {
+            self.store.run(run_id)?
+        } else {
+            None
+        };
         self.store.update_run(
             run_id,
             &RunPatch {
                 status: Some(status.to_string()),
                 ..Default::default()
             },
-        )
+        )?;
+        // A paused task has no next job event to refresh the UI. Emit the
+        // transition at the checkpoint that actually acknowledged the request.
+        if let (Some(events), Some(run)) = (&self.events, prior.filter(|r| r.status != status)) {
+            events.run_updated(
+                run_id,
+                status,
+                run.scanned.max(0) as u64,
+                run.matched.max(0) as u64,
+                run.sent.max(0) as u64,
+                run.skipped.max(0) as u64,
+                run.errors.max(0) as u64,
+                if status == "paused" {
+                    "任务已暂停"
+                } else {
+                    "任务已继续"
+                },
+            );
+        }
+        Ok(())
     }
 }
 
@@ -163,6 +199,10 @@ impl ScheduleStore for StorageBackend {
 }
 
 impl ReplyStore for StorageBackend {
+    fn confirmed_reply_texts(&self, job_id: &str) -> Result<Vec<String>, KuraError> {
+        self.store.confirmed_reply_texts(job_id)
+    }
+
     fn check_reply_pending(&self, job_id: &str) -> Result<(), KuraError> {
         self.store.check_reply_pending(job_id)
     }
@@ -181,16 +221,10 @@ impl ReplyStore for StorageBackend {
         job_id: &str,
         context_hash: &str,
     ) -> Result<Option<ReplyRecord>, KuraError> {
-        let rows = self.store.reply_history(100, None)?;
-        for row in rows {
-            if row.get("job_id").and_then(Value::as_str) == Some(job_id)
-                && row.get("context_hash").and_then(Value::as_str) == Some(context_hash)
-                && row.get("status").and_then(Value::as_str) == Some("draft")
-            {
-                return Self::value_to_reply_record(&row).map(Some);
-            }
-        }
-        Ok(None)
+        self.store.draft_reply(job_id, context_hash)?
+            .as_ref()
+            .map(Self::value_to_reply_record)
+            .transpose()
     }
 
     fn save_reply_draft(
@@ -217,9 +251,15 @@ impl ReplyStore for StorageBackend {
         run_id: &str,
         message: &str,
         daily_limit: Option<u32>,
+        independent_quota: bool,
     ) -> Result<(), KuraError> {
-        self.store
-            .reserve_reply(reply_id, run_id, message, daily_limit.map(|v| v as usize))
+        self.store.reserve_reply_with_quota(
+            reply_id,
+            run_id,
+            message,
+            daily_limit.map(|v| v as usize),
+            independent_quota,
+        )
     }
 
     fn settle_reply(&self, reply_id: &str, status: &str, note: &str) -> Result<(), KuraError> {
@@ -272,6 +312,15 @@ impl ReplyStore for StorageBackend {
 }
 
 impl AutoReplyStore for StorageBackend {
+    fn reply_record_exists(
+        &self,
+        job_id: &str,
+        fingerprint: &str,
+        key: &str,
+    ) -> Result<bool, KuraError> {
+        self.store.reply_record_exists(job_id, fingerprint, key)
+    }
+
     fn auto_reply_check(
         &self,
         job_id: &str,

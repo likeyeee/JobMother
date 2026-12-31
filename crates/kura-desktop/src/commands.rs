@@ -169,21 +169,45 @@ macro_rules! manager_blocking_cmd {
 // ---------- Accounts & Batch Orchestration ----------
 
 #[tauri::command]
+pub async fn account_retry_mount(
+    state: State<'_, AppState>,
+    req: Request<'_>,
+) -> Result<(), String> {
+    let account_id = require_account_id(&req_json(&req))?;
+    state
+        .manager
+        .retry_mount(&account_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn accounts_list(state: State<'_, AppState>) -> Result<Value, String> {
     let mgr = state.manager.clone();
     let mut list = tokio::task::spawn_blocking(move || mgr.accounts_list())
         .await
         .map_err(err_str)?;
+    if let Some(obj) = list.as_object_mut() {
+        let root = state.manager.root_dir();
+        let directory = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        obj.insert("dataDir".into(), json!(directory.to_string_lossy()));
+        obj.insert(
+            "customDataDir".into(),
+            json!(std::env::var_os("KURA_DATA_DIR").is_some_and(|s| !s.is_empty())),
+        );
+    }
     if let Some(arr) = list.get_mut("accounts").and_then(Value::as_array_mut) {
         for item in arr {
             if let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) {
-                if let Some(live) = state.browser.login_state(&id) {
-                    if let Some(obj) = item.as_object_mut() {
-                        obj.insert(
-                            "loginState".to_string(),
-                            serde_json::to_value(live).unwrap_or(Value::String("unknown".into())),
-                        );
+                let browser = state.browser.account_status_json(&id);
+                if let Some(obj) = item.as_object_mut() {
+                    if let Some(live) = browser.get("loginState") {
+                        obj.insert("loginState".into(), live.clone());
                     }
+                    // Keep open tabs attached across refreshes, without forwarding URL queries.
+                    let tabs = browser["tabs"].as_array().into_iter().flatten()
+                        .map(|tab| json!({"id":tab["id"]})).collect::<Vec<_>>();
+                    obj.insert("browser".into(), json!({"tabs":tabs,"activeId":browser["activeId"]}));
                 }
             }
         }
@@ -265,6 +289,11 @@ pub async fn account_start(
 ) -> Result<Value, String> {
     let body = req_json(&req);
     let acct = require_account_id(&body)?;
+    if matches!(body["mode"].as_str(), Some("send" | "preview"))
+        && state.browser.login_state(&acct) == Some(LoginState::Verification)
+    {
+        return Err("该平台正在要求验证，请在视口中处理后再启动".into());
+    }
     let res = state.manager.account_start(body).await.map_err(err_str)?;
     state.browser.set_account_running(&acct, true);
     Ok(res)
@@ -493,12 +522,12 @@ pub async fn account_save_config(
     state: State<'_, AppState>,
     req: Request<'_>,
 ) -> Result<Value, String> {
-    let res = state
-        .manager
-        .account_save_config(req_json(&req))
-        .await
-        .map_err(err_str)?;
-    events::emit_accounts_changed(&app, "config");
+    let body = req_json(&req);
+    let validate_only = body.get("validateOnly").and_then(Value::as_bool) == Some(true);
+    let res = state.manager.account_save_config(body).await.map_err(err_str)?;
+    if !validate_only {
+        events::emit_accounts_changed(&app, "config");
+    }
     Ok(res)
 }
 
@@ -523,11 +552,62 @@ pub async fn account_resume_action(
     svc.resume_action(body).await.map_err(err_str)
 }
 
-account_svc_cmd!(account_schedule_action, schedule_action, sync_running);
-account_svc_cmd!(account_reply_action, reply_action);
+#[tauri::command]
+pub async fn account_schedule_action(
+    state: State<'_, AppState>,
+    req: Request<'_>,
+) -> Result<Value, String> {
+    let body = req_json(&req);
+    let acct = require_account_id(&body)?;
+    if matches!(body["action"].as_str(), Some("check" | "enable" | "resume"))
+        && matches!(
+            state.browser.login_state(&acct),
+            Some(LoginState::Verification | LoginState::Restricted | LoginState::SignedOut)
+        )
+    {
+        return Err("请先在账号视口完成登录或验证，再开启排程".into());
+    }
+    let result = state
+        .manager
+        .account_schedule_action(body)
+        .await
+        .map_err(err_str);
+    sync_account_running(&state, &acct);
+    result
+}
+#[tauri::command]
+pub async fn account_reply_action(state: State<'_, AppState>, req: Request<'_>) -> Result<Value, String> {
+    let body = req_json(&req);
+    let acct = require_account_id(&body)?;
+    if state.browser.login_state(&acct) == Some(LoginState::Restricted) {
+        return Err("平台限制访问，未打开或发送消息".into());
+    }
+    let svc = state.manager.account_service(&acct).map_err(err_str)?;
+    state.browser.set_account_running(&acct, true);
+    let result = svc.reply_action(body).await.map_err(err_str);
+    sync_account_running(&state, &acct);
+    result
+}
 account_svc_cmd!(account_reply_conversation, reply_conversation);
 account_svc_cmd!(account_resolve_reply, resolve_reply);
-account_svc_cmd!(account_auto_reply_action, auto_reply_action, sync_running);
+#[tauri::command]
+pub async fn account_auto_reply_action(
+    state: State<'_, AppState>,
+    req: Request<'_>,
+) -> Result<Value, String> {
+    let body = req_json(&req);
+    let acct = require_account_id(&body)?;
+    if state.browser.login_state(&acct) == Some(LoginState::Restricted)
+        && !matches!(body["action"].as_str(), Some("disable" | "stop" | "status"))
+    {
+        return Err("平台限制访问，未启动自动回复".into());
+    }
+    let svc = state.manager.account_service(&acct).map_err(err_str)?;
+    state.browser.set_account_running(&acct, true);
+    let result = svc.auto_reply_action(body).await.map_err(err_str);
+    sync_account_running(&state, &acct);
+    result
+}
 account_svc_cmd!(account_resolve_delivery, resolve_delivery);
 account_svc_cmd!(account_diagnostics_query, diagnostics_query);
 account_svc_cmd!(account_greetings_list, greetings_list);
@@ -549,8 +629,13 @@ pub async fn global_preset_save(
     req: Request<'_>,
 ) -> Result<Value, String> {
     let body = req_json(&req);
+    let validate_only = body.get("validateOnly").and_then(Value::as_bool) == Some(true);
     let preset_val = body.get("config").cloned().unwrap_or(body);
     let mgr = state.manager.clone();
+    if validate_only {
+        run_blocking(move || mgr.validate_global_preset(preset_val)).await?;
+        return Ok(serde_json::json!({"valid":true}));
+    }
     let saved = run_blocking(move || mgr.global_preset_save(preset_val)).await?;
     events::emit_accounts_changed(&app, "preset");
     Ok(saved)
@@ -616,21 +701,14 @@ pub async fn export_history_csv(
     req: Request<'_>,
 ) -> Result<Value, String> {
     let body = req_json(&req);
-    let svc =
-        target_service_for_optional_account(&state.manager, get_str(&body, &["accountId", "account_id"]))?;
+    let manager = state.manager.clone();
     let Some(path) =
         dialogs::save_file_dialog(&app, "导出投递历史", "投递记录.csv", "CSV", &["csv"]).await
     else {
         return Ok(Value::Null);
     };
     let out_path = path.clone();
-    run_blocking(move || {
-        if out_path.exists() {
-            fs::remove_file(&out_path).map_err(|e| format!("无法覆盖目标文件: {e}"))?;
-        }
-        svc.export_history_csv(&out_path, None).map_err(err_str)
-    })
-    .await?;
+    run_blocking(move || manager.export_deliveries_csv(&body, &out_path)).await?;
     Ok(Value::String(path.to_string_lossy().to_string()))
 }
 
@@ -704,7 +782,30 @@ pub async fn import_config_json(
             return Err("配置文件超过 1 MiB 限制".to_string());
         }
         let raw = fs::read_to_string(&path).map_err(err_str)?;
-        serde_json::from_str(&raw).map_err(|e| format!("配置 JSON 解析失败: {e}"))
+        let value: Value =
+            serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| {
+                format!(
+                    "配置 JSON 解析失败，第 {} 行，第 {} 列",
+                    e.line(),
+                    e.column()
+                )
+            })?;
+        if ![
+            "search",
+            "match",
+            "message",
+            "run",
+            "llm",
+            "auto_reply",
+            "schedule",
+            "browser",
+        ]
+        .iter()
+        .any(|key| value.get(*key).is_some_and(Value::is_object))
+        {
+            return Err("未找到有效的投递配置分区，请选择从软件导出的 JSON 文件".into());
+        }
+        Ok(value)
     })
     .await?;
 
@@ -723,10 +824,19 @@ pub async fn import_config_json(
 }
 
 #[tauri::command]
-pub async fn open_data_dir(state: State<'_, AppState>, req: Request<'_>) -> Result<Value, String> {
+pub async fn open_data_dir(app: AppHandle, req: Request<'_>) -> Result<Value, String> {
     let dir = match optional_account_id(&req_json(&req)) {
-        Some(id) => state.manager.account_dir(&id),
-        None => state.manager.root_dir().to_path_buf(),
+        Some(id) => {
+            let state = app
+                .try_state::<AppState>()
+                .ok_or_else(|| "账号尚未加载".to_string())?;
+            let id = kura_types::validate_account_id(&id).map_err(err_str)?;
+            if !state.manager.registry().accounts.iter().any(|a| a.id == id) {
+                return Err("账号不存在".into());
+            }
+            state.manager.account_dir(&id)
+        }
+        None => kura_types::data_dir(),
     };
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录: {e}"))?;
     #[cfg(target_os = "windows")]

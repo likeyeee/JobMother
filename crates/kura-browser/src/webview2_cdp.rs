@@ -57,6 +57,7 @@ pub trait WebView2Backend: Send + Sync {
 /// tab creation/visibility/viewport bounds while `WebView2CdpDriver` owns CDP automation.
 #[async_trait]
 pub trait WebView2Host: Send + Sync {
+    fn report_authenticated(&self, _tab_id: &str) {}
     async fn open_tab(&self, platform: Platform) -> Result<(String, Arc<dyn WebView2Backend>), KuraError>;
     async fn activate_tab(&self, tab_id: &str) -> Result<(), KuraError>;
     async fn set_viewport(&self, rect: Rect) -> Result<(), KuraError>;
@@ -360,6 +361,12 @@ impl PageHandle for WebView2PageHandle {
         self.platform
     }
 
+    fn report_authenticated(&self) {
+        if let Some(host) = &self.host {
+            host.report_authenticated(&self.id);
+        }
+    }
+
     async fn url(&self) -> Result<String, KuraError> {
         self.backend.current_url().await
     }
@@ -377,12 +384,37 @@ impl PageHandle for WebView2PageHandle {
             return Err(KuraError::Browser("只能在对应平台的会话中打开招聘网页".into()));
         }
         self.ensure_chrome_environment().await?;
-        self.backend.navigate(url).await?;
+        // Navigate() returns as soon as WebView2 accepts the request. Keep the
+        // old page out of detail checks and never clear a newly arrived result.
+        const DOCUMENT: &str = "({origin:performance.timeOrigin,ready:document.readyState,href:location.href})";
+        let before = self.eval_raw(DOCUMENT).await.ok();
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .captures
             .on_navigation(url, false);
+        self.backend.navigate(url).await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Ok(doc) = self.eval_raw(DOCUMENT).await {
+                let href = doc["href"].as_str().unwrap_or("");
+                let committed = before.as_ref().map_or(href == url, |previous| {
+                    previous["origin"] != doc["origin"]
+                        || (href == url && previous["href"] != doc["href"])
+                });
+                if committed && (url == "about:blank" || href != "about:blank")
+                    && matches!(doc["ready"].as_str(), Some("interactive" | "complete"))
+                {
+                    break;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(KuraError::LayoutChanged(
+                    "等待新页面加载超时，已停止读取上一页内容".into(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        }
         let _ = self.fit_to_width().await;
         Ok(())
     }
@@ -400,18 +432,10 @@ impl PageHandle for WebView2PageHandle {
     }
 
     async fn evaluate(&self, script: &str) -> Result<Value, KuraError> {
-        let wrapped = format!(
-            "(() => {{ try {{ const value = (() => {{{script}\n}})(); return {{ok:true,value:value===undefined?null:value}}; }} catch(e) {{ return {{ok:false,error:String(e.message)}}; }} }})()"
-        );
-        let res = self.eval_raw(&wrapped).await?;
-        if res.get("ok").and_then(Value::as_bool) != Some(true) {
-            let msg = res
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("网页跳转，未返回操作结果");
-            return Err(KuraError::Browser(msg.to_string()));
-        }
-        Ok(res.get("value").cloned().unwrap_or(Value::Null))
+        // Callers provide expressions (including IIFEs and Promises). CDP returns
+        // their completion value and exception details directly. A function-body
+        // wrapper discards the result and makes every expression look like null.
+        self.eval_raw(script).await
     }
 
     async fn evaluate_with_arg(&self, script: &str, arg: Value) -> Result<Value, KuraError> {

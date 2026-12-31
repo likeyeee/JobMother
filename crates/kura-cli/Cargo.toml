@@ -8,6 +8,16 @@ version.workspace = true
 name = "kura-cli"
 path = "src/main.rs"
 
+[features]
+default = ["webview"]
+webview = ["dep:kura-desktop"]
+
+[target.'cfg(windows)'.dependencies]
+kura-desktop = { path = "../kura-desktop", optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3"
+
 [dependencies]
 kura-types.workspace = true
 kura-storage.workspace = true

@@ -2,7 +2,7 @@
 
 use crate::control::Controller;
 use crate::event_hub::EventHub;
-use crate::replies::{generate_reply, send_reply, ReplyStore};
+use crate::replies::{generate_reply, send_reply_counted, ReplyStore};
 use chrono::Utc;
 use kura_types::error::clean_error_text;
 use kura_types::{
@@ -51,6 +51,12 @@ impl Default for AutoReplyState {
 
 /// Extended store hook for auto-reply deduplication and counters.
 pub trait AutoReplyStore: ReplyStore {
+    fn reply_record_exists(
+        &self,
+        job_id: &str,
+        fingerprint: &str,
+        key: &str,
+    ) -> Result<bool, KuraError>;
     fn auto_reply_check(
         &self,
         job_id: &str,
@@ -240,8 +246,26 @@ impl AutoReplyWorkflow {
         run_id: &str,
         scan_only: bool,
     ) -> CycleSummary {
+        self.cycle_for(config, adapter, page, control, run_id, scan_only, None)
+            .await
+    }
+
+    /// A selected, confirmed application may be reopened even when the site's
+    /// inbox supplies a contact token but no public posting ID.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cycle_for(
+        &self,
+        config: &Config,
+        adapter: &dyn PlatformAdapter,
+        page: &dyn PageHandle,
+        control: &Controller,
+        run_id: &str,
+        scan_only: bool,
+        target: Option<&Job>,
+    ) -> CycleSummary {
         let mut summary = CycleSummary::default();
         let mut current: Option<(Job, ConversationData)> = None;
+        let mut detail = String::new();
 
         {
             let mut st = self.state.lock().unwrap();
@@ -280,7 +304,22 @@ impl AutoReplyWorkflow {
 
         let result: Result<(), KuraError> = async {
             control.checkpoint().await?;
-            let entries = adapter.inbox_scan(page, config, 100).await?;
+            let entries = if let Some(job) = target {
+                if job.platform != config.platform || job.job_id.is_empty() || job.title.is_empty()
+                {
+                    return Err(KuraError::Config("当前会话与所选账号或职位不符".into()));
+                }
+                vec![InboxEntry {
+                    job_id: job.job_id.clone(),
+                    title: job.title.clone(),
+                    company: job.company.clone(),
+                    recruiter: job.recruiter.clone(),
+                    job: Some(job.clone()),
+                    ..Default::default()
+                }]
+            } else {
+                adapter.inbox_scan(page, config, 100).await?
+            };
             let mut visited: HashSet<(String, String)> = HashSet::new();
 
             for entry in entries {
@@ -327,6 +366,7 @@ impl AutoReplyWorkflow {
                     Ok(ctx) => ctx,
                     Err(err @ KuraError::NeedsAttention(_)) => return Err(err),
                     Err(err @ KuraError::StopRequested(_)) => return Err(err),
+                    Err(err) if target.is_some() => return Err(err),
                     Err(err) => {
                         let cleaned = clean_error_text(&err.to_string());
                         let note = format!("{} · {}：{cleaned}", entry.company, entry.recruiter);
@@ -340,18 +380,23 @@ impl AutoReplyWorkflow {
                     }
                 };
 
-                let _ = self.store.mark_reply_contact(&job);
-                let _ = self.store.save_reply_conversation(&job, &context);
+                self.store.mark_reply_contact(&job)?;
+                self.store.save_reply_conversation(&job, &context)?;
                 current = Some((job.clone(), context.clone()));
                 self.state.lock().unwrap().job = Some(job.clone());
 
                 if !context.can_reply {
+                    detail = context.reason.clone();
                     self.record_check(run_id, &job, &context, "skipped", &context.reason, "INFO");
                     summary.skipped += 1;
                     current = None;
                     continue;
                 }
                 if let Err(err) = self.store.check_reply_pending(&job.job_id) {
+                    if !matches!(err, KuraError::Config(_)) {
+                        return Err(err);
+                    }
+                    detail = err.clean_message();
                     self.record_check(
                         run_id,
                         &job,
@@ -369,14 +414,44 @@ impl AutoReplyWorkflow {
                 } else {
                     &context.reply_key
                 };
-                if let Ok(Some((status, _))) = self.store.auto_reply_check(&job.job_id, dedupe_key) {
-                    if matches!(status.as_str(), "generating" | "sent" | "failed") {
+                if let Some((status, _)) = self.store.auto_reply_check(&job.job_id, dedupe_key)? {
+                    if status == "manual" {
+                        detail = "这轮消息需要本人处理，未重新生成或发送".into();
+                        summary.skipped += 1;
+                        current = None;
+                        continue;
+                    }
+                    let retry_generation = status == "failed"
+                        && target.is_some()
+                        && !self.store.reply_record_exists(
+                            &job.job_id,
+                            &context.fingerprint,
+                            dedupe_key,
+                        )?;
+                    if !retry_generation
+                        && matches!(status.as_str(), "generating" | "sent" | "failed")
+                    {
+                        detail = match status.as_str() {
+                            "sent" => "同一轮消息已有送达记录，未重复回复",
+                            "generating" => "这轮消息正在处理，未重复生成",
+                            _ => "这轮消息需要本人处理，请核对之前的记录",
+                        }
+                        .into();
                         summary.skipped += 1;
                         current = None;
                         continue;
                     }
                 }
 
+                if config.auto_reply.ask_only {
+                    if let Err(err) = crate::replies::validate_job_inquiry(&context, None) {
+                        detail = err.clean_message();
+                        self.record_check(run_id, &job, &context, "manual", &detail, "INFO");
+                        summary.skipped += 1;
+                        current = None;
+                        continue;
+                    }
+                }
                 summary.matched += 1;
                 self.state.lock().unwrap().pending = summary.matched;
                 self.record_check(
@@ -392,8 +467,25 @@ impl AutoReplyWorkflow {
                     continue;
                 }
 
-                if let Some(limit) = config.run.daily_limit {
-                    if self.store.attempts_today().unwrap_or(0) >= limit as u64 {
+                if self
+                    .store
+                    .find_draft_reply(&job.job_id, &context.fingerprint)?
+                    .is_some()
+                {
+                    detail = "此会话已有本地草稿，未覆盖或发送".into();
+                    self.record_check(run_id, &job, &context, "skipped", &detail, "INFO");
+                    summary.skipped += 1;
+                    current = None;
+                    continue;
+                }
+                if let Some(limit) = config
+                    .run
+                    .daily_limit
+                    .filter(|_| !config.auto_reply.independent_quota)
+                {
+                    if self.store.attempts_today()? >= limit as u64 {
+                        // Keep the unprocessed turn pending for a later explicit check.
+                        current = None;
                         return Err(KuraError::NeedsAttention(
                             "今日发送上限（含投递和回复）已达到，自动回复已停止".into(),
                         ));
@@ -403,7 +495,10 @@ impl AutoReplyWorkflow {
                 // Burst settle: wait so back-to-back recruiter messages arrive as one turn.
                 control.sleep(config.auto_reply.settle_seconds).await?;
                 let stable = adapter.read_conversation(page, &job, config).await?;
-                if stable.fingerprint != context.fingerprint {
+                if stable.fingerprint != context.fingerprint || !stable.can_reply {
+                    detail = "会话已变化，未生成或发送，请重新检查".into();
+                    self.record_check(run_id, &job, &context, "superseded", &detail, "INFO");
+                    summary.skipped += 1;
                     self.store.record_event(
                         Some(run_id),
                         "INFO",
@@ -438,7 +533,19 @@ impl AutoReplyWorkflow {
                 .await
                 {
                     Ok(rec) => rec,
+                    Err(KuraError::NeedsAttention(note))
+                        if config.auto_reply.ask_only && note.contains("本人") =>
+                    {
+                        // A deliberate handoff must not be retried as a failed model call.
+                        detail = note;
+                        self.record_check(run_id, &job, &context, "manual", &detail, "INFO");
+                        summary.skipped += 1;
+                        current = None;
+                        continue;
+                    }
                     Err(KuraError::ConversationChanged(msg)) => {
+                        detail = msg.clone();
+                        summary.skipped += 1;
                         self.record_check(run_id, &job, &context, "superseded", &msg, "INFO");
                         current = None;
                         continue;
@@ -460,8 +567,7 @@ impl AutoReplyWorkflow {
                     &format!("正在核对并回复 {}", job.company),
                     None,
                 );
-                summary.attempts += 1;
-                match send_reply(
+                match send_reply_counted(
                     self.store.as_ref(),
                     adapter,
                     page,
@@ -471,17 +577,21 @@ impl AutoReplyWorkflow {
                     config,
                     control,
                     run_id,
+                    &mut summary.attempts,
                 )
                 .await
                 {
                     Ok(_) => {}
                     Err(KuraError::ConversationChanged(msg)) => {
+                        detail = msg.clone();
+                        summary.skipped += 1;
                         self.record_check(run_id, &job, &context, "superseded", &msg, "INFO");
                         current = None;
                         continue;
                     }
                     Err(err @ KuraError::StopRequested(_)) => return Err(err),
                     Err(err @ KuraError::NeedsAttention(_)) => return Err(err),
+                    Err(err) if target.is_some() => return Err(err),
                     Err(err) => {
                         let cleaned = clean_error_text(&err.to_string());
                         self.record_check(run_id, &job, &context, "failed", &cleaned, "WARNING");
@@ -498,16 +608,40 @@ impl AutoReplyWorkflow {
                     st.total_sent += 1;
                 }
                 current = None;
-                control.delay(config.run.action_delay).await?;
+                if target.is_some() {
+                    // Keep the newly sent text in the same, verified conversation.
+                    // A refresh failure must never downgrade a confirmed receipt.
+                    if let Ok(latest) = adapter.read_conversation(page, &job, config).await {
+                        if latest
+                            .messages
+                            .iter()
+                            .any(|m| m.role == "assistant" && m.content == record.message)
+                        {
+                            let _ = self.store.save_reply_conversation(&job, &latest);
+                        }
+                    }
+                } else {
+                    control.delay(config.run.action_delay).await?;
+                }
             }
             Ok(())
         }
         .await;
 
+        let _ = self.store.update_run_counts(
+            run_id,
+            summary.scanned,
+            summary.matched,
+            summary.sent,
+            summary.skipped,
+            summary.errors,
+            summary.attempts,
+            &summary.note,
+        );
         match result {
             Ok(()) => {
-                let note = format!(
-                    "本轮检查 {} 个会话，发现 {} 条待回复消息{}",
+                let mut note = format!(
+                    "本轮检查 {} 个会话，发现 {} 轮待回复消息{}",
                     summary.scanned,
                     summary.matched,
                     if scan_only {
@@ -516,6 +650,10 @@ impl AutoReplyWorkflow {
                         format!("，已送达 {} 条", summary.sent)
                     }
                 );
+                if target.is_some() && !detail.trim().is_empty() {
+                    note.push('。');
+                    note.push_str(&detail);
+                }
                 summary.status = "completed".into();
                 summary.note = note.clone();
                 {

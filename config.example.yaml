@@ -1,5 +1,5 @@
 # JobMother configuration template (copy to ./data/global-preset.yaml or ./data/desktop.yaml)
-# 100% compatible with legacy desktop.yaml exports.
+# 桌面端会为每个账号合并独立设置。保存前请保留已有配置和登录目录。
 
 platform: boss
 platform_filters: {}
@@ -27,7 +27,12 @@ match:
   mode: precise
   target_roles: []
   title_any: []
+  # 排除职位标题中包含任一词的岗位。
+  title_exclude: []
+  # 非空时只保留简历原文中存在的词，并要求岗位至少命中其一。
+  resume_any: []
   legacy_title_reviewed: true
+  # 分别检查标题、公司、地点、标签、福利与描述。
   exclude: []
   exclude_companies: []
   description_all: []
@@ -43,11 +48,16 @@ message:
   mode: custom
   template: 您好，我对贵公司的{title}岗位很感兴趣，希望进一步了解岗位要求和团队情况，方便交流吗？
   instructions: 结合这个岗位最相关的真实经历或技能，简洁说明匹配点，表达应聘意愿并邀请交流。
+  # mode 为 ai 时可开启。用职位原文中的职责发问，本次招呼请求不传简历。
+  ai_question_only: false
+  # Windows 内置驱动当前没有可用的前程无忧 IM 通道。
   job51_greeting: false
   job58_greeting: false
+  # 开启后可能额外发送鱼泡账号的附件简历。
   yupao_send_resume: false
 
 run:
+  # 按真实尝试次数限制，回执未明也会占一次。
   max_sends: 5
   daily_limit: null
   daily_limit_custom: false
@@ -76,6 +86,7 @@ llm:
 
 auto_reply:
   liepin_transport: hybrid
+  # 单次自动回复结束后不持续轮询。独立计数只在本轮确认中选择。
   interval_seconds: 30
   settle_seconds: 2.0
 

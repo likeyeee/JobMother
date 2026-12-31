@@ -1549,6 +1549,7 @@ impl WebViewHost {
         };
         let this = self.clone();
         tauri::async_runtime::spawn(async move {
+            let mut last = LoginState::Unknown;
             for delay_ms in [250u64, 850, 1500] {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 let still_current = this
@@ -1560,9 +1561,27 @@ impl WebViewHost {
                     return;
                 }
                 let observed = this.probe_tab_login_state(&tab_id, platform).await;
+                // Account headers often render a temporary login link while
+                // loading. A challenge or a confirmed profile takes priority.
+                if !this
+                    .lock()
+                    .accounts
+                    .get(&account_id)
+                    .is_some_and(|st| st.login_probe_seq == seq && st.tabs.contains_key(&tab_id))
+                {
+                    return;
+                }
+                if observed == LoginState::SignedOut && (last != observed || delay_ms < 1500) {
+                    last = observed;
+                    continue;
+                }
+                last = observed;
                 if observed != LoginState::Unknown {
                     this.apply_observed_login_state(&account_id, observed, source);
-                    return;
+                    // The callback shell may load before the refusal notice.
+                    if platform != Platform::Job58 || observed != LoginState::Verification {
+                        return;
+                    }
                 }
             }
         });
@@ -1586,7 +1605,10 @@ impl WebViewHost {
                     let Some(st) = g.accounts.get(&account_id) else {
                         return;
                     };
-                    if st.login_state == LoginState::Authenticated {
+                    if matches!(
+                        st.login_state,
+                        LoginState::Authenticated | LoginState::Restricted
+                    ) {
                         return;
                     }
                     st.active_tab.clone().map(|tid| (tid, st.platform))
@@ -1628,7 +1650,8 @@ impl WebViewHost {
         };
 
         let mut observed = LoginState::Unknown;
-        let max_attempts = if created_temp { 20 } else { 5 };
+        let max_attempts = if created_temp { 20 } else { 6 };
+        let mut negatives = 0;
         for attempt in 0..max_attempts {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(450)).await;
@@ -1643,6 +1666,15 @@ impl WebViewHost {
                 continue;
             }
             observed = self.probe_tab_login_state(&tab_id, platform).await;
+            if observed == LoginState::SignedOut {
+                negatives += 1;
+                if negatives < 3 || (created_temp && attempt < 5) {
+                    observed = LoginState::Unknown;
+                    continue;
+                }
+            } else {
+                negatives = 0;
+            }
             if observed != LoginState::Unknown {
                 break;
             }
@@ -1753,6 +1785,30 @@ pub struct AccountWebViewHost {
 #[cfg(windows)]
 #[async_trait::async_trait]
 impl kura_browser::webview2_cdp::WebView2Host for AccountWebViewHost {
+    fn report_authenticated(&self, tab_id: &str) {
+        {
+            let mut state = self.parent.lock();
+            let Some(account) = state.accounts.get_mut(&self.account_id) else {
+                return;
+            };
+            if !account.tabs.contains_key(tab_id)
+                || matches!(
+                    account.login_state,
+                    LoginState::Verification | LoginState::Restricted
+                )
+            {
+                return;
+            }
+            // Discard stale page-load observations, including in-flight CDP reads.
+            account.login_probe_seq = account.login_probe_seq.wrapping_add(1);
+        }
+        self.parent.apply_observed_login_state(
+            &self.account_id,
+            LoginState::Authenticated,
+            LoginProbeSource::TaskAdapter,
+        );
+    }
+
     async fn open_tab(
         &self,
         platform: Platform,
@@ -1763,6 +1819,16 @@ impl kura_browser::webview2_cdp::WebView2Host for AccountWebViewHost {
             .create_tab_inner(&self.account_id, platform, platform.jobs_url().to_string(), false)
             .await
             .map_err(kura_types::KuraError::Browser)?;
+        // Native WebView2 creation precedes the first navigation. Let the site
+        // settle before adapters decide whether a saved login has expired.
+        for _ in 0..32 {
+            let loading = self.parent.lock().accounts.get(&self.account_id)
+                .and_then(|s| s.tabs.get(&tab_id)).is_some_and(|tab| tab.loading);
+            if !loading {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         Ok((tab_id.clone(), self.parent.backend_for_tab(&tab_id)))
     }
 

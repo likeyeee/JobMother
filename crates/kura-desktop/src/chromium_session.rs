@@ -294,7 +294,7 @@ mod tests {
                 (count > 0).then(|| (mtime, entry.path(), count))
             })
             .collect();
-        profiles.sort_by(|a, b| b.0.cmp(&a.0));
+        profiles.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         let Some((_, profile_dir, count)) = profiles.first() else {
             println!("[probe] no profile with BOSS cookies");
             return;

@@ -23,18 +23,21 @@ import {
   buildResumeDraft,
   fileExtBadge,
   isResumeDraftDirty,
+  resumeDirections,
 } from "./resume_core.js";
 
 const ADVANCED_TAG_ROWS = [
   ["target_roles", "目标同义词", "留空自动跟随职位关键词", "如：React 工程师"],
   ["title_any", "职位名必含词", "标题至少命中一项，留空不限", "如：高级、架构"],
-  ["exclude", "排除关键词", "标题或描述命中任意词即跳过", "如：外包、驻场"],
+  ["title_exclude", "职位名排除词", "只检查标题，不误伤职责中的协作岗位", "如：助播、经纪人"],
+  ["resume_any", "简历匹配词", "至少一项同时出现在简历原文和岗位中。精准模式还会核对职责。留空关闭。", "如：带货、讲解、直播"],
+  ["exclude", "排除关键词", "检查职位名、公司、地点、标签、福利和描述，任一字段命中即跳过", "如：外包、驻场"],
   ["exclude_companies", "排除公司", "命中公司名称直接跳过", "输入公司名回车添加"],
   ["description_all", "JD 必含全部", "含双休冲突校验，留空不限", "如：双休、五险一金"],
 ];
 
 const GREETING_TOGGLES = {
-  job51: ["job51_greeting", "投递成功后打招呼"],
+  job51: ["job51_greeting", "尝试站内招呼（需另有可用通道）"],
   job58: ["job58_greeting", "投递后在微聊打招呼"],
   yupao: ["yupao_send_resume", "免费聊后发附件简历"],
 };
@@ -105,7 +108,7 @@ function renderAccordion({ key, open, title, summary, hasValue, badge, scope, pa
     </section>`;
 }
 
-function renderScheduleTimeline(batches, overlaps) {
+export function renderScheduleTimeline(batches, overlaps = findOverlaps(batches)) {
   const clock = new Date();
   const pct = (m) => `${(m / 1440) * 100}%`;
   return `
@@ -186,11 +189,25 @@ function renderBulletCard({ title, hint, field, items, tone, scope, dis, locked 
     </section>`;
 }
 
+export function renderSkillChips(skills, scope, locked = false) {
+  return skills.map((skill, idx) => `
+    <span class="skill-chip">
+      <span>${esc(skill)}</span>
+      ${locked ? "" : `<button type="button" class="skill-chip-x" data-resume-skill-remove="${idx}" data-scope="${scope}" data-tip="移除技能" aria-label="移除 ${esc(skill)}">×</button>`}
+    </span>`).join("");
+}
+
 function renderResumeView({ resume, resumeDraft, resumeUi, scope, locked }) {
   const doc = resume?.document || null;
   const draft = resumeDraft || buildResumeDraft(doc);
   const ui = resumeUi || { rawExpanded: false, analyzing: false };
-  const dis = locked ? "disabled" : "";
+  const dis = locked || ui.analyzing ? "disabled" : "";
+  const issue = ui.analyzing ? `<div class="inline-banner" role="status" data-analysis-progress>
+    <span>正在等待模型分析 · <span data-analysis-elapsed="${scope}">0m00s</span>。可以切换页面，取消后保留现有简历。</span>
+    <button type="button" class="btn sm" data-cancel-analysis="${scope}" ${ui.analysisCancelling ? "disabled" : ""}>${ui.analysisCancelling ? "正在取消…" : "取消分析"}</button>
+  </div>` : ui.analysisError ? `<div class="inline-banner warn" role="alert" data-resume-error>
+    ${icon("info", 15)}<span>本次未生成新画像。<span data-mask>${esc(ui.analysisError)}</span>。请修正后重新提取。</span>
+  </div>` : "";
   const hasDoc = !!doc;
   const charCount = (draft.text || "").length;
   const hasProfile = !!draft.profile;
@@ -208,7 +225,7 @@ function renderResumeView({ resume, resumeDraft, resumeUi, scope, locked }) {
 
   const topCard = hasDoc
     ? `
-      <section class="resume-banner resume-dropzone" data-resume-dropzone data-scope="${scope}" data-locked="${locked ? "1" : "0"}">
+      <section class="resume-banner resume-dropzone" data-resume-dropzone data-scope="${scope}" data-locked="${locked || ui.analyzing ? "1" : "0"}">
         ${hiddenFileInput}
         <div class="rf-main">
           <span class="rf-badge tone-${badge.tone}">${badge.label}</span>
@@ -233,7 +250,7 @@ function renderResumeView({ resume, resumeDraft, resumeUi, scope, locked }) {
         ${dropOverlay}
       </section>`
     : `
-      <section class="resume-empty-drop resume-dropzone" data-resume-dropzone data-scope="${scope}" data-locked="${locked ? "1" : "0"}">
+      <section class="resume-empty-drop resume-dropzone" data-resume-dropzone data-scope="${scope}" data-locked="${locked || ui.analyzing ? "1" : "0"}">
         ${hiddenFileInput}
         <div class="red-inner">
           <span class="red-ico">${icon("upload", 20)}</span>
@@ -265,13 +282,27 @@ function renderResumeView({ resume, resumeDraft, resumeUi, scope, locked }) {
     personaHtml = renderPersonaSkeleton();
   } else if (hasProfile) {
     const p = draft.profile;
+    const directions = draft.text === doc?.text ? resumeDirections(doc) : [];
     personaHtml = `
       <div class="persona-section">
+        ${directions.length ? `<section class="persona-card resume-directions" data-resume-directions>
+          <header class="persona-card-head">
+            <div><h3>从简历选择求职方向</h3>
+              <span>选择后可编辑搜索词、目标岗位、标题必含词和简历匹配词。保存后生效，保留城市、薪资、排除项和投递上限。</span>
+            </div>
+          </header>
+          ${directions.map((choice, idx) => `<div class="resume-direction">
+            <div><strong>${esc(choice.role)}</strong><span>搜索词　${esc(choice.keywords.join("、"))}</span></div>
+            <button type="button" class="btn sm" data-apply-direction="${idx}" data-scope="${scope}" ${dis}>填入筛选条件</button>
+          </div>`).join("")}
+          ${p.match_terms?.length ? `<div class="skill-wall">${p.match_terms.map(s=>`<span class="skill-chip">${esc(s)}</span>`).join("")}</div>` : ""}
+        </section>` : ""}
+
         <section class="persona-card persona-summary-card">
           <header class="persona-card-head">
             <div>
               <h3>个人概况</h3>
-              <span>点击文字即可无缝微调，作为 AI 匹配与定制招呼的核心名片</span>
+              <span>可编辑概况，用于 AI 定制招呼。搜索方向由筛选条件决定。</span>
             </div>
             <span class="persona-count num">${(p.summary || "").length} / 4,000</span>
           </header>
@@ -287,11 +318,7 @@ function renderResumeView({ resume, resumeDraft, resumeUi, scope, locked }) {
             <span class="persona-count num">${p.skills.length} / ${MAX_PROFILE_ITEMS}</span>
           </header>
           <div class="skill-wall">
-            ${p.skills.map((skill, idx) => `
-              <span class="skill-chip">
-                <span>${esc(skill)}</span>
-                ${locked ? "" : `<button type="button" class="skill-chip-x" data-resume-skill-remove="${idx}" data-scope="${scope}" data-tip="移除技能" aria-label="移除 ${esc(skill)}">×</button>`}
-              </span>`).join("")}
+            ${renderSkillChips(p.skills, scope, locked)}
             ${locked || p.skills.length >= MAX_PROFILE_ITEMS ? "" : `
               <input type="text" class="skill-add-input" data-resume-skill-input data-scope="${scope}" placeholder="+ 添加技能…" aria-label="添加核心技能">`}
           </div>
@@ -334,7 +361,7 @@ function renderResumeView({ resume, resumeDraft, resumeUi, scope, locked }) {
       </section>`;
   }
 
-  return `<div class="resume-workspace" data-resume-workspace="${scope}">${topCard}${rawDrawer}${personaHtml}</div>`;
+  return `<div class="resume-workspace" data-resume-workspace="${scope}">${topCard}${issue}${rawDrawer}${personaHtml}</div>`;
 }
 
 function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, locked, accordions, customPaceOpen = false, resumeDraft = null, resumeUi = null) {
@@ -348,14 +375,19 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
   }
 
   if (subTab === "schedule") {
-    const batches = cfg.schedule?.batches || [];
+    if (isAccount && !pm.supportsSchedule) return `
+      <div class="flush-section" data-schedule-unsupported>
+        <h2>${esc(pm.name)}暂不支持定时排程</h2>
+        <p class="setting-hint">可在账号卡片中启动匹配预览或自动投递。其他平台的时间段不会应用到此账号。</p>
+      </div>`;
+    const batches = (cfg.schedule?.batches || []).filter(b => !isAccount || b.platform === platform);
     const overlaps = findOverlaps(batches);
     return `
       <div class="flush-section">
         <div class="flush-section-head">
           <div>
             <h2 class="inline-flex-gap">24 小时定时排程 ${overrideBadge(isAccount, overrideKeys, "schedule", scope)}</h2>
-            <p class="setting-hint">最多 24 个时间段 · 错过窗口不补跑 · 猎聘暂不支持排程</p>
+            <p class="setting-hint">${isAccount ? "仅适用此账号。保存后需确认开启，错过时段不补投。" : "最多 24 段，按平台分配。保存后请到各账号的排程页单独开启，猎聘暂不支持。"}</p>
           </div>
           <button type="button" class="btn sm" data-strat-batch-add data-scope="${scope}" ${dis || batches.length >= 24 ? "disabled" : ""}>${icon("plus", 13)} 添加时间段</button>
         </div>
@@ -368,8 +400,8 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
                 <input type="time" data-strat-batch-id="${esc(b.id)}" data-batch-key="start" data-scope="${scope}" value="${esc(b.start)}" ${dis}>
                 <span class="muted">至</span>
                 <input type="time" data-strat-batch-id="${esc(b.id)}" data-batch-key="end" data-scope="${scope}" value="${esc(b.end)}" ${dis}>
-                <select data-strat-batch-id="${esc(b.id)}" data-batch-key="platform" data-scope="${scope}" ${dis}>
-                  ${SCHEDULE_PLATFORMS.map((p) => `<option value="${p.id}" ${b.platform === p.id ? "selected" : ""}>${p.name}</option>`).join("")}
+                <select data-strat-batch-id="${esc(b.id)}" data-batch-key="platform" data-scope="${scope}" ${isAccount ? "disabled" : dis}>
+                  ${SCHEDULE_PLATFORMS.filter(p => !isAccount || p.id === platform).map((p) => `<option value="${p.id}" ${b.platform === p.id ? "selected" : ""}>${p.name}</option>`).join("")}
                 </select>
                 ${renderUnitInput({ cls: "sm", attrs: `min="1" max="2000" data-strat-batch-id="${esc(b.id)}" data-batch-key="quantity" data-scope="${scope}"`, value: b.quantity, unit: "次", dis })}
                 ${renderUnitInput({ cls: "sm", attrs: `min="0" max="1440" data-strat-batch-id="${esc(b.id)}" data-batch-key="rest_minutes" data-scope="${scope}"`, value: b.rest_minutes, unit: "分休", dis })}
@@ -388,7 +420,7 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
   const showCustomPace = activeTier === "custom";
   const jobDelay = Array.isArray(cfg.run.job_delay) ? cfg.run.job_delay : [10, 18];
   const cooldownSec = Array.isArray(cfg.run.cooldown_seconds) ? cfg.run.cooldown_seconds : [45, 90];
-  const needsCity = CITY_REQUIRED_PLATFORMS.has(platform) && cfg.search.city === "全国";
+  const needsCity = cfg.search.city === "全国" && (!isAccount || CITY_REQUIRED_PLATFORMS.has(platform));
   const acc = accordions || { platform: false, advanced: false };
   const pfSum = summarizePlatformFilters(platform, cfg.search.filters);
   const advSum = summarizeAdvancedRules(cfg);
@@ -410,7 +442,9 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
       </div>
       <div class="template-line" data-strat-preview data-scope="${scope}" data-tip-when="overflow">预览：${esc(renderTemplatePreview(msg.template, { city: cfg.search.city }))}</div>`
     : mode === "ai"
-      ? `<div class="greeting-input-wrap" data-holiday-input data-holiday-ledge="top"><textarea rows="2" class="subtle-textarea" data-strat-instructions data-scope="${scope}" placeholder="可选：补充 AI 招呼重点与语气要求（如简洁务实、突出架构经验）" ${dis}>${esc(msg.instructions || "")}</textarea></div>`
+      ? `<div class="inline-switch-line"><span>仅询问岗位，不引用个人经历</span>${renderToggleSwitch('data-strat-msg-toggle="ai_question_only"', !!msg.ai_question_only, "仅询问岗位", locked, scope)}</div>
+        ${msg.ai_question_only ? '<p class="setting-hint">AI 从职位原文选择工作事项和提问角度，按固定句式询问。此招呼请求不传简历。</p>' : ""}
+        <div class="greeting-input-wrap" data-holiday-input data-holiday-ledge="top"><textarea rows="2" class="subtle-textarea" data-strat-instructions data-scope="${scope}" placeholder="可选：补充 AI 招呼重点与语气要求（如简洁务实、突出架构经验）" ${dis}>${esc(msg.instructions || "")}</textarea></div>`
       : "";
 
   const advancedBody = `
@@ -460,13 +494,13 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
   return `
     <div class="core-rows" data-strat-scope="${scope}">
       ${renderSettingRow({
-        label: "职位关键词", hint: "回车或逗号分隔，匹配搜索词", align: "start",
+        label: "职位关键词", hint: "按填写顺序依次搜索。回车、逗号、顿号或分号分隔", align: "start",
         badge: overrideBadge(isAccount, overrideKeys, "search.keywords", scope),
         control: renderTagInput("search.keywords", cfg.search.keywords, { placeholder: "如：前端开发、React", disabled: locked, scope, ariaLabel: "职位关键词" }),
       })}
       ${renderSettingRow({
         label: "目标城市",
-        hint: needsCity ? `${esc(pm.name)}需选择具体城市` : "搜索职位时优先定位该城市",
+        hint: needsCity ? (isAccount ? `${esc(pm.name)}需选择具体城市` : "智联、前程无忧、58 同城需选择具体城市，可在账号中单独设置") : "搜索职位时优先定位该城市",
         badge: needsCity ? `<span class="badge warn">需具体城市</span>` : overrideBadge(isAccount, overrideKeys, "search.city", scope),
         control: renderCityPair(cfg.search.city, platform, regions, locked, scope),
       })}
@@ -475,10 +509,22 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
         badge: overrideBadge(isAccount, overrideKeys, "run", scope),
         control: `
           <div class="target-pair">
-            ${renderUnitInput({ cls: "ctrl-num", attrs: `min="1" max="2000" data-strat-run="max_sends" data-scope="${scope}"`, value: cfg.run.max_sends ?? 20, unit: "次/批", ariaLabel: "单次目标投递数", dis })}
+            ${renderUnitInput({ cls: "ctrl-num", attrs: `min="1" max="2000" data-strat-run="max_sends" data-scope="${scope}"`, value: cfg.run.max_sends ?? "", unit: "次/批", ariaLabel: "单次目标投递数", dis })}
             ${renderUnitInput({ cls: "ctrl-num", attrs: `min="1" max="2000" data-strat-run="daily_limit" data-scope="${scope}"`, value: cfg.run.daily_limit ?? "", placeholder: "不限", unit: "次/日", ariaLabel: "每日尝试上限", dis })}
           </div>`,
       })}
+      ${renderSettingRow({
+        label: "单次新增浏览上限",
+        hint: "只计算本轮新发现的职位。留空不限，已处理的职位保留去重记录。",
+        badge: overrideBadge(isAccount, overrideKeys, "search.max_jobs", scope),
+        control: renderUnitInput({ cls: "ctrl-num", attrs: `min="1" data-search-limit="max_jobs" data-scope="${scope}"`, value: cfg.search.max_jobs ?? "", placeholder:"不限", unit: "个/批", ariaLabel: "单次新增浏览上限", dis }),
+      })}
+      ${!isAccount || ["yupao", "job51"].includes(platform) ? renderSettingRow({
+        label: "追加加载结果",
+        hint: "前程无忧翻页、鱼泡滚动加载。每个关键词分别计数，留空或 0 只读首批。",
+        badge: overrideBadge(isAccount, overrideKeys, "search.max_scrolls", scope),
+        control: renderUnitInput({ cls: "ctrl-num", attrs: `min="0" data-search-limit="max_scrolls" data-scope="${scope}"`, value: cfg.search.max_scrolls ?? "", placeholder:"0", unit:"次", ariaLabel:"每个关键词追加加载次数", dis }),
+      }) : ""}
       ${renderSettingRow({
         label: "投递节奏", hint: "控制岗位间浏览间隔与冷却频率", align: showCustomPace ? "start" : "center",
         control: `
@@ -513,7 +559,7 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
       })}
       ${renderSettingRow({
         label: "招呼模式与模板",
-        hint: isJob51 ? "前程无忧默认直接投递在线简历" : "支持 AI 定制或自定义变量模板",
+        hint: isJob51 ? "前程无忧投递在线简历。此版本暂未接通站内消息，扫码聊天需在手机端完成。" : "支持 AI 定制或自定义变量模板",
         badge: overrideBadge(isAccount, overrideKeys, "message", scope),
         align: "start",
         extraClass: "setting-row--last-core",
@@ -522,12 +568,12 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
             <div class="greeting-top">
               <select class="ctrl-sel" data-strat-msg-mode data-scope="${scope}" aria-label="招呼模式" ${dis || isJob51 || (isJob58 && !msg.job58_greeting) ? "disabled" : ""}>
                 ${isJob51
-                  ? `<option value="platform">${msg.job51_greeting ? "投递简历后打招呼" : "仅投递在线简历"}</option>`
+                  ? `<option value="platform">${msg.job51_greeting ? "投递简历后尝试招呼" : "仅投递在线简历"}</option>`
                   : isJob58 && !msg.job58_greeting
                     ? `<option value="platform">仅投递简历</option>`
                     : `<option value="ai" ${mode === "ai" ? "selected" : ""}>AI 定制招呼</option>
                        <option value="custom" ${mode === "custom" ? "selected" : ""}>自定义模板</option>
-                       <option value="platform" ${mode === "platform" ? "selected" : ""}>${isYupao ? "仅免费聊（默认）" : "平台默认招呼"}</option>`}
+                       ${isJob58 ? "" : `<option value="platform" ${mode === "platform" ? "selected" : ""}>${isYupao ? "仅免费聊（默认）" : "平台默认招呼"}</option>`}`}
               </select>
               ${greetingToggle}
             </div>
@@ -540,7 +586,7 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
         key: "platform", open: acc.platform, title: `平台专属筛选（${esc(pm.name)}）`,
         summary: pfSum.text || "默认跟随网页条件", hasValue: pfSum.count > 0,
         badge: overrideBadge(isAccount, overrideKeys, "search.filters", scope), scope,
-        body: renderPlatformFilterGrid(platform, cfg.search.filters, cfg.search.keywords, locked, scope),
+        body: (isAccount ? "" : `<p class="setting-hint">以下条件仅同步到${esc(pm.name)}账号。其他平台请在账号的独立配置中设置。</p>`) + renderPlatformFilterGrid(platform, cfg.search.filters, cfg.search.keywords, locked, scope),
       })}
       ${renderAccordion({
         key: "advanced", open: acc.advanced, title: "高阶匹配规则与薪资过滤",
@@ -551,10 +597,17 @@ function renderStrategyBody(cfg, resume, overrideKeys, regions, scope, subTab, l
     </div>`;
 }
 
+// Model settings have a separate save action. Unsaved AI fields must never
+// become active as a side effect of changing a city or a delivery cap.
+export function strategyDirty(store) {
+  const withoutAi = cfg => JSON.stringify({ ...cfg, llm: undefined });
+  return !!(store.globalPreset && store.globalPresetDraft &&
+    withoutAi(store.globalPresetDraft) !== withoutAi(store.globalPreset));
+}
+
 export function renderPresetSaveStatus(store) {
   const resumeDirty = isResumeDraftDirty(store.resumeDrafts?.global, store.globalResume?.document);
-  const configDirty = !!(store.globalPreset && store.globalPresetDraft
-    && JSON.stringify(store.globalPresetDraft) !== JSON.stringify(store.globalPreset));
+  const configDirty = strategyDirty(store);
   if (resumeDirty || configDirty) return `<span class="save-flash dirty"><i class="dirty-dot" aria-hidden="true"></i>未保存更改</span>`;
   if (store.presetSaveFlash === "saved") return `<span class="save-flash ok">${icon("check", 12)} 已保存</span>`;
   return "";
@@ -565,8 +618,7 @@ export function renderGlobalPresetPage(store) {
   if (!cfg) return `<div class="preset-page"><div class="preset-content"><div class="empty-state"><p>正在加载全局策略模板…</p></div></div></div>`;
   const sub = store.presetSubTab || "filters";
   const resumeDirty = isResumeDraftDirty(store.resumeDrafts?.global, store.globalResume?.document);
-  const configDirty = !!(store.globalPreset && store.globalPresetDraft
-    && JSON.stringify(store.globalPresetDraft) !== JSON.stringify(store.globalPreset));
+  const configDirty = strategyDirty(store);
   const anyDirty = resumeDirty || configDirty;
   return `
     <div class="preset-page">
@@ -574,7 +626,7 @@ export function renderGlobalPresetPage(store) {
         <div class="preset-header-inner">
           <div class="preset-title-block">
             <h1>全局策略模板</h1>
-            <p>未单独覆盖的账号将继承此模板，保存后热更新至空闲账号。</p>
+            <p>未单独覆盖的账号将继承此模板。空闲账号立即生效，运行中的账号结束任务后生效。</p>
           </div>
           <div class="preset-header-actions">
             ${renderSubTabs(sub, "preset-sub", [["filters", "筛选与招呼"], ["resume", "默认简历"], ["schedule", "默认排程"]])}
@@ -609,7 +661,7 @@ export function renderAccountConfigDrawer(store) {
   const pm = PLATFORM_MAP[card.platform] || PLATFORM_MAP.boss;
   const sub = store.configDrawerTab || "filters";
   const ovKeys = store.configDrawerOverrideKeys || [];
-  const locked = !!(card.active && !card.paused);
+  const locked = !!(card.active || card.paused || card.scheduled || card.autoReplyEnabled);
   const acctResume = store.configDrawerSnapshot?.resume || store.globalResume;
   const acctResumeDirty = isResumeDraftDirty(store.resumeDrafts?.account, acctResume?.document);
 
@@ -623,7 +675,7 @@ export function renderAccountConfigDrawer(store) {
               <h2 data-mask>${esc(card.alias)}</h2>
               <span class="badge ${ovKeys.length ? "accent" : "muted"}">${ovKeys.length ? `${ovKeys.length} 项覆盖` : "全部跟随全局"}</span>
             </div>
-            <p>${esc(pm.name)} · ${locked ? "运行中，停止或暂停后可编辑覆盖项" : "修改仅覆盖此账号，不影响其他账号"}</p>
+            <p>${esc(pm.name)} · ${locked ? "任务已启动，停止后可编辑覆盖项" : "修改仅覆盖此账号，不影响其他账号"}</p>
           </div>
           <button type="button" class="icon-btn" data-close-config-drawer data-tip="关闭配置抽屉" data-tip-kbd="Esc" aria-label="关闭">${icon("close", 18)}</button>
         </div>
@@ -632,6 +684,19 @@ export function renderAccountConfigDrawer(store) {
           ${ovKeys.length ? `<button type="button" class="link-btn" data-reset-all-overrides="${esc(id)}" ${locked ? "disabled" : ""}>全部恢复跟随全局</button>` : ""}
         </div>
         <div class="drawer-body drawer-body--flush">
+          ${sub === "schedule" && pm.supportsSchedule ? `
+            <div class="inline-banner" data-schedule-toolbar>
+              ${card.scheduled ? `
+                <p>${esc(card.scheduleNote || "排程已开启")}${card.scheduleNextAt && !card.schedulePaused ? " · 下次 " + esc(new Date(card.scheduleNextAt * 1000).toLocaleString()) : ""}</p>
+                <button type="button" class="btn sm" data-schedule-control="${card.schedulePaused ? "resume" : "pause"}">${card.schedulePaused ? "继续排程" : "暂停排程"}</button>
+                <button type="button" class="btn sm danger" data-schedule-control="disable">停止排程</button>
+              ` : `
+                <p>${card.scheduleStatus === "needs_attention" ? esc(card.scheduleNote) : "排程未开启。退出软件后需手动重新开启。"}</p>
+                <button type="button" class="btn sm" data-schedule-review ${locked || !cfg.schedule?.batches?.length ? "disabled" : ""}>检查并开启排程</button>
+              `}
+            </div>` : ""}
+          ${sub === "resume" && !acctResume?.document && store.globalResume?.document
+            ? '<div class="inline-banner">当前使用全局默认简历。导入或保存本账号简历后，只对此账号生效。</div>' : ""}
           ${renderStrategyBody(
             cfg,
             acctResume,

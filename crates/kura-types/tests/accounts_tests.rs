@@ -184,7 +184,7 @@ fn login_state_machine_enforces_all_invariants_exhaustively() {
         LoginProbeSource::TaskAdapter,
     ];
 
-    // Exhaustive property check across all 4 x 4 x 4 = 64 state transitions.
+    // Exhaustive property check across all login states and probe sources.
     for current in LoginState::ALL {
         for observed in LoginState::ALL {
             for source in sources {
@@ -228,9 +228,23 @@ fn login_state_machine_enforces_all_invariants_exhaustively() {
     for garbage in ["", " ", "logged_in", "true", "null", "SIGNED_OUT", "admin"] {
         assert_eq!(LoginState::from_probe_str(garbage), LoginState::Unknown);
     }
-    assert_eq!(LoginState::from_probe_str("authenticated"), LoginState::Authenticated);
-    assert_eq!(LoginState::from_probe_str(" signed-out "), LoginState::SignedOut);
-    assert_eq!(LoginState::from_probe_str("VERIFICATION"), LoginState::Verification);
+    assert_eq!(
+        LoginState::from_probe_str("authenticated"),
+        LoginState::Authenticated
+    );
+    assert_eq!(
+        LoginState::from_probe_str(" signed-out "),
+        LoginState::SignedOut
+    );
+    assert_eq!(
+        LoginState::from_probe_str("VERIFICATION"),
+        LoginState::Verification
+    );
+    assert_eq!(
+        LoginState::from_probe_str("restricted"),
+        LoginState::Restricted
+    );
+    assert!(!LoginState::Restricted.is_durable());
 
     // Invariant 6: Option-A navigation — only SignedOut forces QR login page; Authenticated/Unknown open jobs.
     assert_eq!(LoginState::SignedOut.initial_preview_action(), "login");

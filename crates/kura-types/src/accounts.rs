@@ -136,14 +136,17 @@ pub enum LoginState {
     Authenticated,
     SignedOut,
     Verification,
+    /// A platform refusal without an interactive verification step.
+    Restricted,
 }
 
 impl LoginState {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Unknown,
         Self::Authenticated,
         Self::SignedOut,
         Self::Verification,
+        Self::Restricted,
     ];
 
     /// Parse canonical probe script output; any unexpected/garbage string becomes `Unknown`.
@@ -152,6 +155,7 @@ impl LoginState {
             "authenticated" => Self::Authenticated,
             "signed-out" => Self::SignedOut,
             "verification" => Self::Verification,
+            "restricted" => Self::Restricted,
             _ => Self::Unknown,
         }
     }
@@ -162,6 +166,7 @@ impl LoginState {
             Self::Authenticated => "authenticated",
             Self::SignedOut => "signed-out",
             Self::Verification => "verification",
+            Self::Restricted => "restricted",
         }
     }
 
@@ -170,7 +175,7 @@ impl LoginState {
     }
 
     /// Durable states persisted in `accounts.json` across restarts.
-    /// Transient `Unknown` / `Verification` never overwrite durable persistence.
+    /// Transient page states (unknown, verification and restricted) are not persisted.
     pub const fn is_durable(self) -> bool {
         matches!(self, Self::Authenticated | Self::SignedOut)
     }

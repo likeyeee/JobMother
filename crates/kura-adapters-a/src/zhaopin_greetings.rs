@@ -359,7 +359,7 @@ impl ZhaopinGreetings {
     location.origin + location.pathname === 'https://i.zhaopin.com/im/greeting/setting' &&
     (!expected.row || (row === document.getElementById(expected.row.id) && row?.querySelector('.greeting-list__content')?.innerText.trim() === expected.row.text)) &&
     (expected.value === null || (editor === document.querySelector('.phrase-modal textarea') && editor?.value === expected.value));
-  e.setAttribute('data-kura-target', expected.token);
+  e.setAttribute('data-kura-target', expected.token); e[Symbol.for('deliverdesk.clickTarget')] = expected.token;
   e.addEventListener('click', event => {{
     if (!e[Symbol.for('deliverdesk.actionGuard')]()) {{ event.preventDefault(); event.stopImmediatePropagation(); }}
   }}, {{ capture: true, once: true }});

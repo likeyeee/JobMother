@@ -38,7 +38,7 @@ import { NAV_ITEMS, renderSidebar, renderTitlebar } from "./modules/shell.js";
 import { patchAccountCard, renderAccountsPage } from "./modules/accounts.js";
 import { hideGlobalTooltip, initGlobalTooltip } from "./modules/tooltip.js";
 import { renderPreviewDrawer } from "./modules/preview_drawer.js";
-import { renderAccountConfigDrawer, renderGlobalPresetPage, renderPresetSaveStatus } from "./modules/strategy.js";
+import { renderAccountConfigDrawer, renderGlobalPresetPage, renderPresetSaveStatus, renderScheduleTimeline, renderSkillChips, strategyDirty } from "./modules/strategy.js";
 import {
   MAX_PROFILE_ITEMS,
   MAX_RESUME_FILE_BYTES,
@@ -54,10 +54,11 @@ import {
   makeDropStamp,
   pickSupportedResumePath,
   removeListItem,
+  resumeDirections,
   validateResumeSavePayload,
 } from "./modules/resume_core.js";
 import { filterDeliveries, renderHistoryDetailModal, renderHistoryPage } from "./modules/history.js";
-import { renderRepliesPage } from "./modules/replies.js";
+import { conversationKey, currentContact, replySession, renderRepliesPage, renderAutoReplyConfirm } from "./modules/replies.js";
 import { renderLogsPage } from "./modules/logs.js";
 import {
   buildAiSnapshot,
@@ -70,6 +71,7 @@ import {
   renderPickerHud,
   renderRemoveAccountModal,
   renderSendConfirmModal,
+  renderScheduleConfirmModal,
   renderSessionImportModal,
   renderSessionPreviewMarkup,
   renderSettingsPage,
@@ -165,6 +167,7 @@ function ensureResumeDraft(scope) {
 }
 
 function syncResumeDraft(scope, snap, { collapseRaw = false } = {}) {
+  if (store.resumeUi[scope]) store.resumeUi[scope].analysisError = "";
   if (scope === "global") store.globalResume = snap || store.globalResume;
   else if (store.configDrawerSnapshot) store.configDrawerSnapshot.resume = snap || store.configDrawerSnapshot.resume;
   store.resumeDrafts[scope] = buildResumeDraft(snap?.document || null);
@@ -178,8 +181,7 @@ function syncPresetSaveUi() {
     const saveBtn = appEl.querySelector("[data-save-global-preset]");
     if (saveBtn) {
       const dirty = isResumeDraftDirty(store.resumeDrafts.global, store.globalResume?.document)
-        || !!(store.globalPreset && store.globalPresetDraft
-          && JSON.stringify(store.globalPresetDraft) !== JSON.stringify(store.globalPreset));
+        || strategyDirty(store);
       saveBtn.classList.toggle("is-dirty-pulse", dirty);
     }
   }
@@ -215,7 +217,7 @@ function clearDropzoneStates({ includeImporting = false } = {}) {
 const DROPZONE_MODES = {
   valid: ["is-drag-over", "松开鼠标立即导入并更新简历", "支持 PDF / DOCX / MD / TXT", "upload", 18, ""],
   invalid: ["is-drag-invalid", "仅支持 PDF / DOCX / MD / TXT 格式", "不支持该文件类型", "alert", 18, ""],
-  locked: ["is-drag-invalid", "运行中不可替换简历", "请先停止或暂停该账号任务", "alert", 18, ""],
+  locked: ["is-drag-invalid", "运行中不可替换简历", "请先停止该账号任务", "alert", 18, ""],
   importing: ["is-importing", "正在解析简历内容…", "请稍候", "reload", 18, "spin"],
 };
 
@@ -243,8 +245,12 @@ function updateDropzoneForPaths(dz, paths) {
 async function runResumeAction(scope, payload, okMsg, { errPrefix = "简历操作失败", onError, collapseRaw = false, silentCancel = false } = {}) {
   const cmd = scope === "account" ? "account_resume_action" : "global_resume_action";
   const body = scope === "account" ? { ...payload, accountId: store.configDrawerAccountId } : payload;
+  const requestUi = store.resumeUi[scope];
+  const current = () => requestUi === store.resumeUi[scope] &&
+    (scope !== "account" || body.accountId === store.configDrawerAccountId);
   try {
     const res = await invoke(cmd, body);
+    if (!current()) return null;
     if (res === null || res === undefined) {
       onError?.();
       if (!silentCancel) render();
@@ -255,7 +261,14 @@ async function runResumeAction(scope, payload, okMsg, { errPrefix = "简历操�
     render();
     return res;
   } catch (err) {
+    if (!current()) return null;
     onError?.();
+    if (payload.action === "analyze" && requestUi.analysisCancelling && String(errMsg(err)).includes("取消")) {
+      requestUi.analysisError = "";
+      toast("已取消简历分析，未写入新画像");
+      return null;
+    }
+    if (payload.action === "analyze") requestUi.analysisError = String(errMsg(err));
     toast(`${errPrefix}：${errMsg(err)}`, "error");
     render();
     return null;
@@ -263,7 +276,7 @@ async function runResumeAction(scope, payload, okMsg, { errPrefix = "简历操�
 }
 
 async function importResumeByPath(scope, filePath, dz) {
-  if (dz?.dataset?.locked === "1") return toast("请先停止或暂停该账号任务，再拖入导入简历", "warn");
+  if (dz?.dataset?.locked === "1") return toast("请先停止该账号任务，再拖入导入简历", "warn");
   if (!filePath || !RESUME_EXT_RE.test(filePath)) return toast("仅支持拖入 PDF、DOCX、MD 或 TXT 格式的简历文件", "warn");
   const base = fileBaseName(filePath);
   setDropzoneState(dz, "importing", base);
@@ -287,7 +300,7 @@ async function fileToBase64(file) {
 
 async function importResumeFromFile(scope, file, dz) {
   if (!file) return;
-  if (dz?.dataset?.locked === "1") return toast("请先停止或暂停该账号任务，再导入简历", "warn");
+  if (dz?.dataset?.locked === "1") return toast("请先停止该账号任务，再导入简历", "warn");
   if (file.path && RESUME_EXT_RE.test(file.path)) return importResumeByPath(scope, file.path, dz);
   if (!RESUME_EXT_RE.test(file.name || "")) return toast("仅支持导入 PDF、DOCX、MD 或 TXT 格式的简历文件", "warn");
   if (file.size > MAX_RESUME_FILE_BYTES) return toast("简历文件超过 10 MB 上限", "error");
@@ -338,7 +351,7 @@ async function saveDirtyResume(scope) {
   const cmd = scope === "account" ? "account_resume_action" : "global_resume_action";
   const body = scope === "account" ? { ...check.payload, accountId: store.configDrawerAccountId } : check.payload;
   const res = await invoke(cmd, body);
-  if (res) syncResumeDraft(scope, res);
+  if (res && (scope === "global" || body.accountId === store.configDrawerAccountId)) syncResumeDraft(scope, res);
   return { saved: true, ok: true };
 }
 
@@ -353,8 +366,16 @@ function commitResumeSkills(inputEl) {
   inputEl.value = "";
   if (capped) toast(`核心技能最多保留 ${MAX_PROFILE_ITEMS} 项`, "warn");
   if (addedCount > 0 || capped) {
-    render();
-    appEl.querySelector(`[data-resume-skill-input][data-scope="${scope}"]`)?.focus();
+    // Keep the focused field and the clicked Save target alive during blur.
+    const wall = inputEl.closest(".skill-wall");
+    if (wall) {
+      wall.querySelectorAll(".skill-chip").forEach(chip => chip.remove());
+      inputEl.insertAdjacentHTML("beforebegin", renderSkillChips(items, scope));
+      inputEl.hidden = items.length >= MAX_PROFILE_ITEMS;
+      const counter = wall.closest(".persona-skills-card")?.querySelector(".persona-count");
+      if (counter) counter.textContent = `${items.length} / ${MAX_PROFILE_ITEMS}`;
+    }
+    syncPresetSaveUi();
   }
 }
 
@@ -372,7 +393,7 @@ function syncSettingsHeaderState() {
   const saveBtn = appEl.querySelector("[data-save-all-settings]");
   if (saveBtn) {
     const dirty = isAiDirty(store);
-    saveBtn.disabled = !dirty;
+    saveBtn.disabled = !dirty || !!store.llmSaving || !!store.llmTesting;
     saveBtn.classList.toggle("is-dirty", dirty);
   }
   const advEl = appEl.querySelector('[data-summary="settingsAdvanced"]');
@@ -416,10 +437,26 @@ function applyPrivacy(on) {
   setStorage(PRIVACY_KEY, store.privacyMasked ? "1" : "0");
 }
 
+function accountAlias(platform, typed) {
+  if (typed?.trim()) return typed.trim();
+  const name = PLATFORM_MAP[platform]?.name || "账号";
+  const used = new Set([...store.accounts.values()].map(card => card.alias));
+  let i = 1;
+  while (used.has(`${name} · ${i}`)) i++;
+  return `${name} · ${i}`;
+}
+
 const MODAL_RESET = {
-  addAccount: () => { store.addAccountOpen = false; },
+  addAccount: () => {
+    if (store.creatingAccount) return;
+    store.addAccountOpen = false;
+    store.addAccountAlias = "";
+    store.addAccountNote = "";
+  },
   removeAccount: () => { store.removeAccountId = null; },
   sendConfirm: () => { store.sendConfirm = null; },
+  scheduleConfirm: () => { store.scheduleConfirm = null; },
+  autoReplyConfirm: () => { store.autoReplyConfirm = null; },
   historyDetail: () => { store.historyDetail = null; },
   sessionImport: () => { store.sessionImportModal = null; },
   update: () => { if (!store.updateApplying) { store.updateModalOpen = false; store.updateError = ""; } },
@@ -434,7 +471,7 @@ function closeModal(name) {
 
 const isBlockingOverlayOpen = () => Boolean(
   store.configDrawerAccountId || store.addAccountOpen || store.removeAccountId
-  || store.sendConfirm || store.historyDetail || store.sessionImportModal
+  || store.sendConfirm || store.scheduleConfirm || store.autoReplyConfirm || store.historyDetail || store.sessionImportModal
   || store.updateModalOpen || store.paletteOpen,
 );
 
@@ -517,8 +554,28 @@ function queueCardPatch(accountId) {
   });
 }
 
-async function loadAccounts() {
-  const res = await invoke("accounts_list");
+// A list requested before a control acknowledgement can arrive afterwards.
+// Coalesce overlapping reads and discard snapshots that predate a transition.
+let accountRefresh = null;
+let refreshAgain = false;
+function invalidateAccountRead() {
+  if (accountRefresh) refreshAgain = true;
+}
+function loadAccounts() {
+  if (accountRefresh) {
+    refreshAgain = true;
+    return accountRefresh;
+  }
+  accountRefresh = (async () => {
+    do {
+      refreshAgain = false;
+      const res = await invoke("accounts_list");
+      if (!refreshAgain) applyAccountList(res);
+    } while (refreshAgain);
+  })().finally(() => { accountRefresh = null; });
+  return accountRefresh;
+}
+function applyAccountList(res) {
   const nextMap = new Map();
   const order = [];
   for (const raw of (res?.accounts || [])) {
@@ -528,10 +585,27 @@ async function loadAccounts() {
     order.push(card.id);
   }
   store.accounts = nextMap;
+  if (res?.dataDir) store.dataDir = res.dataDir;
+  store.customDataDir = !!res?.customDataDir;
   store.accountOrder = order;
   setRegistryFromPayload(store, res?.registry);
   store.lastSavedRegistryJson = JSON.stringify(pickRegistryNums(store.registry));
   for (const id of [...store.selectedIds]) if (!nextMap.has(id)) store.selectedIds.delete(id);
+}
+
+async function reconcileControl(ids, action) {
+  const pending = () => ids.some(id => {
+    const card = store.accounts.get(id);
+    if (!card || !(card.active || card.paused || card.scheduled)) return false;
+    return action === "stop" || card.paused !== (action === "pause");
+  });
+  for (const delay of [0, 240, 450, 900, 1400]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    await loadAccounts();
+    if (!pending()) break;
+  }
+  if (pending()) toast("控制请求已发出，正在等当前步骤结束。请查看账号状态。", "warn");
+  render();
 }
 
 async function loadGlobalPreset() {
@@ -543,7 +617,7 @@ async function loadGlobalPreset() {
       if (!store.llmSavedSnapshot) store.llmSavedSnapshot = buildAiSnapshot(store.globalPresetDraft.llm, store.llm);
     }
     if (res?.resume) syncResumeDraft("global", res.resume, { collapseRaw: false });
-  } catch {}
+  } catch (err) { toast(`加载全局配置失败：${errMsg(err)}`, "error"); }
 }
 
 async function loadLlmStatus() {
@@ -553,36 +627,173 @@ async function loadLlmStatus() {
     if (store.globalPresetDraft?.llm && !isAiDirty(store)) {
       store.llmSavedSnapshot = buildAiSnapshot(store.globalPresetDraft.llm, store.llm);
     }
-  } catch {}
+  } catch (err) { toast(`读取 AI 配置失败：${errMsg(err)}`, "error"); }
 }
 
-async function loadDeliveries() {
+function historyFilters() {
+  return {
+    accountId: store.historyAccountId || undefined,
+    platform: store.historyPlatform || undefined,
+    status: store.historyStatus || undefined,
+    query: store.historySearch.trim() || undefined,
+  };
+}
+
+let historyRequest = 0;
+async function loadDeliveries(offset = 0) {
+  const seq = ++historyRequest;
   try {
-    store.deliveriesData = (await invoke("all_deliveries", {
-      accountId: store.historyAccountId || undefined,
-      platform: store.historyPlatform || undefined,
-      status: store.historyStatus || undefined,
-      query: store.historySearch || undefined,
-      limit: 120,
-    })) || { items: [], total: 0 };
-  } catch (err) { toast(`加载投递记录失败：${errMsg(err)}`, "error"); }
+    const result = await invoke("all_deliveries", { ...historyFilters(), offset, limit: 120 });
+    if (seq !== historyRequest) return;
+    store.historyOffset = offset;
+    store.deliveriesData = result || { items: [], total: 0 };
+  } catch (err) {
+    if (seq !== historyRequest) return;
+    store.deliveriesData = { items: [], total: 0 };
+    toast(`加载投递记录失败：${errMsg(err)}`, "error");
+  }
 }
 
+let greetingsRequest = 0;
+async function loadGreetings() {
+  const accountId = store.historyAccountId;
+  const seq = ++greetingsRequest;
+  store.greetingsData = { items: [], total: 0 };
+  if (!accountId) return;
+  try {
+    const result = await invoke("account_greetings_list", { accountId });
+    if (seq === greetingsRequest && accountId === store.historyAccountId) store.greetingsData = result;
+  } catch (err) {
+    if (seq === greetingsRequest) toast(`读取招呼记录失败：${errMsg(err)}`, "error");
+  }
+}
+
+async function loadSelectedConversation() {
+  const selected = currentContact(store);
+  if (!selected) return;
+  const { account_id: accountId, job_id: jobId } = selected;
+  store.replySelectedKey = conversationKey(accountId, jobId);
+  const session = replySession(store, accountId, jobId);
+  if (session.fresh || session.busy) return;
+  const seq = ++session.sequence;
+  const saved = await invoke("account_reply_conversation", { accountId, jobId }).catch(() => null);
+  if (session.sequence === seq && saved?.jobId === jobId) session.context = saved.context;
+}
+
+let replyRequest = 0;
 async function loadReplies() {
+  const seq = ++replyRequest;
   try {
-    store.repliesData = (await invoke("all_replies", { accountId: store.replyAccountId || undefined, limit: 100 })) || { items: [], contacts: [], events: [], total: 0 };
-    const first = store.repliesData.contacts?.[0];
-    if (first && !store.replySelectedJobId) {
-      store.replySelectedJobId = first.job_id;
-      store.replyConversation = await invoke("account_reply_conversation", { accountId: first.account_id, jobId: first.job_id }).catch(() => null);
-    }
-  } catch (err) { toast(`加载消息失败：${errMsg(err)}`, "error"); }
+    const result = await invoke("all_replies", { accountId: store.replyAccountId || undefined, limit: 100 });
+    if (seq !== replyRequest) return;
+    store.repliesData = result || { items: [], contacts: [], events: [], total: 0 };
+    await loadSelectedConversation();
+  } catch (err) {
+    if (seq !== replyRequest) return;
+    store.repliesData = { items: [], contacts: [], events: [], total: 0 };
+    toast(`加载消息失败：${errMsg(err)}`, "error");
+  }
 }
 
-async function loadLogs() {
+async function runAutoReply(target, independentQuota) {
+  const { accountId, jobId } = target;
+  const selected = currentContact(store);
+  const session = replySession(store, accountId, jobId);
+  store.autoReplyConfirm = null;
+  if (!selected?.confirmed || selected.account_id !== accountId || selected.job_id !== jobId ||
+      session.busy || session.text?.trim()) {
+    render();
+    return toast("目标会话或草稿已变化，没有发起回复", "warn");
+  }
+  const sequence = ++session.sequence;
+  session.busy = "正在检查招聘方的最新消息…";
+  session.fresh = false;
+  session.resultNote = "";
+  render();
   try {
-    store.logsData = (await invoke("all_logs", { accountId: store.logAccountId || undefined, level: store.logLevel || undefined, limit: 250 })) || { items: [], total: 0 };
-  } catch (err) { toast(`加载日志失败：${errMsg(err)}`, "error"); }
+    const result = await invoke("account_auto_reply_action", {
+      accountId, jobId, action: "reply_job", independentQuota,
+    });
+    if (sequence !== session.sequence) return;
+    session.replyId = null;
+    session.resultNote = result?.note || "未收到明确结果，请检查记录";
+    const saved = await invoke("account_reply_conversation", { accountId, jobId }).catch(() => null);
+    if (sequence === session.sequence && saved?.jobId === jobId) session.context = saved.context;
+    await Promise.all([loadAccounts(), loadReplies()]);
+    toast(session.resultNote, result?.status === "completed" ? "ok" : "warn");
+  } catch (err) {
+    session.resultNote = errMsg(err);
+    toast("自动回复未完成，" + session.resultNote, "error");
+  } finally {
+    if (sequence === session.sequence) session.busy = "";
+    render();
+  }
+}
+
+async function runReplyAction(accountId, jobId, action) {
+  const selected = currentContact(store);
+  if (selected?.account_id !== accountId || selected?.job_id !== jobId) {
+    return toast("会话已变化，请重新选择", "warn");
+  }
+  const session = replySession(store, accountId, jobId);
+  if (session.busy) return;
+  session.resultNote = "";
+  const request = { accountId, jobId, action };
+  if (action !== "read" && (!session.fresh || !session.context?.canReply)) {
+    return toast("请先读取最新对话", "warn");
+  }
+  if (action === "send") {
+    request.message = session.text.trim();
+    if (!request.message) return toast("请输入回复内容", "warn");
+    request.replyId = session.replyId || undefined;
+    request.contextHash = session.context.fingerprint;
+  }
+  const seq = ++session.sequence;
+  session.busy = { read: "正在读取对话…", generate: "正在生成草稿…", send: "正在核对并发送…" }[action];
+  render();
+  try {
+    const result = await invoke("account_reply_action", request);
+    if (session.sequence !== seq) return;
+    if (result?.job?.job_id !== jobId || !result.context ||
+        result.status !== { read: "ready", generate: "draft", send: "sent" }[action]) {
+      throw new Error("未收到本会话的明确结果，请先核对平台记录");
+    }
+    const changed = session.context?.fingerprint && session.context.fingerprint !== result.context.fingerprint;
+    session.context = result.context;
+    session.fresh = true;
+    session.replyId = result.draft?.id || null;
+    if (action === "send") {
+      session.text = "";
+      toast("平台已确认回复送达");
+    } else if (action === "generate" || !session.text) {
+      session.text = result.draft?.message || "";
+    } else if (changed) {
+      session.replyId = null;
+      toast("有新消息，请重新核对草稿后再发送", "warn");
+    }
+    // The "needs my attention" flag belongs to a single incoming turn.
+    // A fresh read may change that flag even when there is no outgoing text.
+    await loadReplies();
+  } catch (err) {
+    session.fresh = false;
+    toast(`${{ read: "读取失败", generate: "生成失败", send: "发送未确认，已保留草稿" }[action]}：${errMsg(err)}`, "error");
+  } finally {
+    session.busy = "";
+    render();
+  }
+}
+
+let logsRequest = 0;
+async function loadLogs() {
+  const seq = ++logsRequest;
+  try {
+    const rows = await invoke("all_logs", { accountId: store.logAccountId || undefined, level: store.logLevel || undefined, query: store.logSearch.trim() || undefined, limit: 250 });
+    if (seq === logsRequest) store.logsData = rows || { items: [], total: 0 };
+  } catch (err) {
+    if (seq !== logsRequest) return;
+    store.logsData = { items: [], total: 0 };
+    toast(`加载日志失败：${errMsg(err)}`, "error");
+  }
 }
 
 function closePreview({ doRender = true } = {}) {
@@ -636,14 +847,16 @@ async function openConfigDrawer(accountId) {
   store.paceCustomMode.account = false;
   try {
     const snap = await invoke("account_snapshot", { accountId });
+    if (store.configDrawerAccountId !== accountId) return;
     store.configDrawerSnapshot = snap;
     store.configDrawerDraft = normalizeConfig(snap?.config || store.globalPreset);
     store.configDrawerOverrides = structuredClone(snap?.overrides || {});
     store.configDrawerOverrideKeys = snap?.overrideKeys || [];
     store.resumeDrafts.account = buildResumeDraft((snap?.resume || store.globalResume)?.document || null);
-    store.resumeUi.account = { rawExpanded: false, analyzing: false };
+    store.resumeUi.account = store.accountAnalyses.get(accountId) || { rawExpanded: false, analyzing: false };
     render();
   } catch (err) {
+    if (store.configDrawerAccountId !== accountId) return;
     store.configDrawerAccountId = null;
     toast(`读取账号配置失败：${errMsg(err)}`, "error");
     render();
@@ -674,6 +887,7 @@ const LOGIN_STATE_LABELS = {
   authenticated: "已登录",
   "signed-out": "待扫码登录",
   verification: "需要安全验证",
+  restricted: "平台限制访问，请暂停使用并按网站提示处理",
   unknown: "暂未识别（请打开预览确认）",
 };
 
@@ -689,7 +903,7 @@ async function checkAccountLogins(accountIds) {
     const payload = ids.length === 1 ? { accountId: ids[0] } : { accountIds: ids };
     const res = await invoke("account_check_login", payload);
     const items = Array.isArray(res?.results) ? res.results : [];
-    const counts = { authenticated: 0, "signed-out": 0, verification: 0, unknown: 0, failed: 0 };
+    const counts = { authenticated: 0, "signed-out": 0, verification: 0, restricted: 0, unknown: 0, failed: 0 };
     for (const item of items) {
       if (!item?.ok) { counts.failed++; continue; }
       const card = store.accounts.get(item.accountId);
@@ -711,9 +925,10 @@ async function checkAccountLogins(accountIds) {
       if (counts.authenticated) parts.push(`${counts.authenticated} 个已登录`);
       if (counts["signed-out"]) parts.push(`${counts["signed-out"]} 个待登录`);
       if (counts.verification) parts.push(`${counts.verification} 个需验证`);
+      if (counts.restricted) parts.push(`${counts.restricted} 个平台限制访问`);
       if (counts.unknown) parts.push(`${counts.unknown} 个未识别`);
       if (counts.failed) parts.push(`${counts.failed} 个失败`);
-      toast(`状态检测完成：${parts.join("，") || "无账号"}`, counts.failed || counts.verification ? "warn" : "ok");
+      toast(`状态检测完成：${parts.join("，") || "无账号"}`, counts.failed || counts.verification || counts.restricted ? "warn" : "ok");
     }
   } catch (err) {
     toast(`检测账号状态失败：${errMsg(err)}`, "error");
@@ -750,7 +965,66 @@ function mergeOverride(path, value) {
   cur[parts[parts.length - 1]] = structuredClone(value);
 }
 
-const syncOverride = (scope, path, value) => { if (scope === "account") mergeOverride(path, value); };
+function syncOverride(scope, path, value) {
+  if (scope === "account") {
+    mergeOverride(path, value);
+    return;
+  }
+  clearTimeout(presetSaveFlashTimer);
+  store.presetSaveFlash = "";
+  syncPresetSaveUi();
+}
+
+function editBatch(el, scope, cfg) {
+  const { stratBatchId, batchKey } = el.dataset;
+  const row = cfg.schedule?.batches?.find(b => b.id === stratBatchId);
+  if (!row || !["quantity", "rest_minutes", "start", "end", "platform"].includes(batchKey)) return;
+  const numeric = ["quantity", "rest_minutes"].includes(batchKey);
+  row[batchKey] = numeric && el.value !== "" ? Number(el.value) : el.value;
+  syncOverride(scope, "schedule.batches", cfg.schedule.batches);
+  // Replacing a focused input during blur drops the subsequent Save click.
+  const preview = el.closest(".flush-section")?.querySelector(".timeline-box");
+  if (preview) preview.outerHTML = renderScheduleTimeline(cfg.schedule.batches);
+}
+
+function setPlatformFilter(cfg, scope, key, raw) {
+  const value = raw.trim();
+  if (value) cfg.search.filters[key] = value;
+  else delete cfg.search.filters[key];
+  // An explicit blank in an account cancels an inherited site-specific filter.
+  syncOverride(scope, `search.filters.${key}`, value);
+  updateRuleSummaries(scope);
+}
+
+function setCity(scope, cfg, city) {
+  if (city && city !== cfg.search.city) {
+    cfg.search.city = city;
+    syncOverride(scope, "search.city", city);
+    if (cfg.search.filters?.["工作区域"]) {
+      setPlatformFilter(cfg, scope, "工作区域", "");
+      toast("城市已切换，请按需重新选择工作区域");
+    }
+  }
+  render();
+}
+
+function strategyProblem(cfg) {
+  const integer = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max;
+  if (!integer(cfg.run.max_sends, 1, 2000)) return "单次目标请填写 1 至 2000 的整数";
+  if (cfg.run.daily_limit != null && !integer(cfg.run.daily_limit, 1, 2000)) return "每日上限请留空或填写 1 至 2000 的整数";
+  if (cfg.search.max_jobs != null && !integer(cfg.search.max_jobs, 1, Number.MAX_SAFE_INTEGER)) return "新增浏览上限请留空或填写正整数";
+  if (cfg.search.max_scrolls != null && !integer(cfg.search.max_scrolls, 0, Number.MAX_SAFE_INTEGER)) return "追加加载次数请留空或填写非负整数";
+  const { salary_min: lo, salary_max: hi } = cfg.match;
+  if ([lo, hi].some(v => v != null && !integer(v, 0, Number.MAX_SAFE_INTEGER))) return "月薪请填写非负整数，留空表示不限";
+  if (lo != null && hi != null && lo > hi) return "月薪下限不能高于上限";
+  for (const [idx,b] of (cfg.schedule?.batches || []).entries()) {
+    const prefix = `排程第 ${idx + 1} 段`;
+    if (!integer(b.quantity, 1, 2000)) return prefix + "的数量需为 1 至 2000 的整数";
+    if (!integer(b.rest_minutes, 0, 1440)) return prefix + "的休息分钟数需为 0 至 1440 的整数";
+    if (!b.start || !b.end || b.end <= b.start) return prefix + "的结束时间须晚于开始时间";
+  }
+  return "";
+}
 
 function getTagListAccessor(cfg, field) {
   if (!cfg) return null;
@@ -802,7 +1076,7 @@ function commitTagsFromText(inputEl, rawText, { remainder = "" } = {}) {
   const scope = inputEl?.dataset?.scope || "global";
   const acc = getTagListAccessor(getCfgByScope(scope), field);
   if (!acc) return false;
-  const additions = String(rawText || "").split(/[，,\n]+/).map((s) => s.trim()).filter(Boolean);
+  const additions = String(rawText || "").split(/[，,、；;\n]+/).map((s) => s.trim()).filter(Boolean);
   inputEl.value = remainder;
   if (!additions.length) return false;
   const current = [...acc.get()].map((s) => String(s).trim()).filter(Boolean);
@@ -822,8 +1096,10 @@ function commitTagsFromText(inputEl, rawText, { remainder = "" } = {}) {
 async function applyAccountConfigSave(accountId, payload, okMsg, errPrefix = "保存失败") {
   try {
     const res = await invoke("account_save_config", { accountId, ...payload });
-    if (res) {
+    if (res && store.configDrawerAccountId === accountId) {
       store.configDrawerDraft = normalizeConfig(res.effectiveConfig);
+      store.configDrawerSnapshot.config = structuredClone(res.effectiveConfig);
+      store.configDrawerSnapshot.overrides = structuredClone(res.overrides || {});
       store.configDrawerOverrides = res.overrides || {};
       store.configDrawerOverrideKeys = res.overrideKeys || [];
     }
@@ -833,16 +1109,8 @@ async function applyAccountConfigSave(accountId, payload, okMsg, errPrefix = "�
   } catch (err) { toast(`${errPrefix}：${errMsg(err)}`, "error"); }
 }
 
-async function persistLlmDraftKey(llmCfg) {
-  const draftKey = String(store.llmKeyDraft || "").trim();
-  if (isOllamaConfig(llmCfg, store.llm) || !draftKey) return;
-  const keyRes = await invoke("llm_action", {
-    action: "save_key",
-    apiKey: draftKey,
-    baseUrl: llmCfg.base_url,
-    apiKeyEnv: llmCfg.api_key_env,
-  });
-  if (keyRes) store.llm = { ...store.llm, ...keyRes };
+function pendingKey(llmCfg) {
+  return isOllamaConfig(llmCfg, store.llm) ? "" : String(store.llmKeyDraft || "").trim();
 }
 
 async function runSessionImport(extraArgs, formatOkMsg, fallbackErr) {
@@ -930,7 +1198,12 @@ const VIEW_RENDERERS = {
   settings: renderSettingsPage,
 };
 
+// A full render replaces the conversation pane even for an unrelated modal.
+let renderedChat = null;
 function render() {
+  const prevChat = appEl.querySelector(".chat-scroll");
+  const prevChatTop = prevChat?.scrollTop || 0;
+  const prevAtEnd = !prevChat || prevChat.scrollHeight - prevChat.clientHeight - prevChatTop <= 2;
   const prevMainScroll = appEl.querySelector(".main-area")?.scrollTop ?? 0;
   const prevDrawerScroll = appEl.querySelector(".drawer-body")?.scrollTop ?? 0;
   const prevView = appEl.dataset.view || "";
@@ -944,6 +1217,8 @@ function render() {
     renderAddAccountModal(store),
     renderRemoveAccountModal(store),
     renderSendConfirmModal(store),
+    renderScheduleConfirmModal(store),
+    renderAutoReplyConfirm(store),
     renderSessionImportModal(store),
     renderUpdateModal(store),
     renderCommandPalette(buildCommands(), store),
@@ -963,6 +1238,16 @@ function render() {
   if (prevDrawerId && prevDrawerId === (store.configDrawerAccountId || "") && prevDrawerScroll > 0) {
     const db = appEl.querySelector(".drawer-body");
     if (db) db.scrollTop = prevDrawerScroll;
+  }
+  const chat = appEl.querySelector(".chat-scroll");
+  const contact = chat && currentContact(store);
+  if (contact) {
+    const session = replySession(store, contact.account_id, contact.job_id);
+    const same = renderedChat?.session === session && renderedChat.context === session.context;
+    chat.scrollTop = same && !prevAtEnd ? prevChatTop : chat.scrollHeight;
+    renderedChat = { session, context: session.context };
+  } else {
+    renderedChat = null;
   }
   if (store.paletteOpen) {
     const inp = appEl.querySelector("[data-palette-input]");
@@ -1001,6 +1286,20 @@ appEl.addEventListener("click", async (ev) => {
   if (!btn) return;
   const ds = btn.dataset;
 
+  if (ds.configFolder || ds.retryMount) {
+    btn.disabled = true;
+    try {
+      if (ds.configFolder) await invoke("open_data_dir", {accountId:ds.configFolder});
+      else {
+        await invoke("account_retry_mount", {accountId:ds.retryMount});
+        await loadAccounts();
+        render();
+        toast("账号已重新加载，请核对独立配置");
+      }
+    } catch (err) { toast(`操作失败：${errMsg(err)}`, "error"); }
+    finally { btn.disabled = false; }
+    return;
+  }
   if (ds.modalClose) return closeModal(ds.modalClose);
   if (ds.windowPicker !== undefined) return;
   if (ds.winCmd) {
@@ -1029,17 +1328,23 @@ appEl.addEventListener("click", async (ev) => {
 
   // Account Matrix actions
   if (ds.openAddAccount !== undefined) { store.addAccountOpen = true; return render(); }
-  if (ds.pickAddPlatform) { store.addAccountPlatform = ds.pickAddPlatform; return render(); }
+  if (ds.pickAddPlatform && !store.creatingAccount) { store.addAccountPlatform = ds.pickAddPlatform; return render(); }
   if (ds.confirmAddAccount !== undefined) {
+    if (store.creatingAccount) return;
+    store.creatingAccount = true;
+    const platform = store.addAccountPlatform;
+    const alias = accountAlias(platform, store.addAccountAlias);
+    const note = store.addAccountNote.trim();
+    render();
     try {
-      const alias = appEl.querySelector("[data-add-alias]")?.value?.trim() || "";
-      const note = appEl.querySelector("[data-add-note]")?.value?.trim() || "";
-      const created = await invoke("account_create", { platform: store.addAccountPlatform, alias: alias || undefined, note });
+      const created = await invoke("account_create", { platform, alias, note });
       store.addAccountOpen = false;
-      toast(`已创建账号：${created?.alias || store.addAccountPlatform}`);
+      store.addAccountAlias = "";
+      store.addAccountNote = "";
+      toast(`已创建账号：${created?.alias || alias}`);
       await loadAccounts();
-      render();
     } catch (err) { toast(`创建失败：${errMsg(err)}`, "error"); }
+    finally { store.creatingAccount = false; render(); }
     return;
   }
   if (ds.acctRemove) { store.removeAccountId = ds.acctRemove; return render(); }
@@ -1055,44 +1360,100 @@ appEl.addEventListener("click", async (ev) => {
     } catch (err) { toast(`移除失败：${errMsg(err)}`, "error"); }
     return;
   }
+  if (ds.scheduleReview !== undefined || ds.confirmSchedule !== undefined || ds.scheduleControl) {
+    const accountId = store.configDrawerAccountId;
+    const card = store.accounts.get(accountId);
+    if (!card || store.scheduleBusy) return;
+    const review = ds.scheduleReview !== undefined;
+    const enable = ds.confirmSchedule !== undefined;
+    if (enable && store.scheduleConfirm?.id !== accountId) return;
+    const action = review ? "check" : enable ? "enable" : ds.scheduleControl;
+    if (review || enable) {
+      if (store.savingAccountConfig ||
+          JSON.stringify(store.configDrawerSnapshot?.overrides || {}) !== JSON.stringify(store.configDrawerOverrides || {}) ||
+          isResumeDraftDirty(store.resumeDrafts.account, getResumeSnapshotByScope("account")?.document)) {
+        return toast("请先保存独立配置和简历，再检查排程", "warn");
+      }
+    }
+    const expectedBatches = enable ? store.scheduleConfirm.batches : store.configDrawerDraft.schedule.batches;
+    store.scheduleBusy = true;
+    if (enable) store.scheduleConfirm = null;
+    try {
+      await invoke("account_schedule_action", {accountId, action, expectedBatches});
+      await loadAccounts();
+      if (review) {
+        if (store.configDrawerAccountId === accountId) {
+          store.scheduleConfirm = {id:accountId, batches: structuredClone(expectedBatches)};
+        }
+      } else {
+        toast(({ enable:"已开启排程", pause:"已暂停排程，时段继续计时", resume:"已继续排程", disable:"已停止排程" })[action]);
+        if (action === "disable" && store.configDrawerAccountId === accountId) store.configDrawerAccountId = null;
+      }
+    } catch (err) { toast(`排程操作失败：${errMsg(err)}`, "error"); }
+    finally { store.scheduleBusy = false; render(); }
+    return;
+  }
+  if (ds.acctStop) {
+    try {
+      await invoke("account_control", { accountId: ds.acctStop, action: "stop" });
+      toast("已请求停止，正在核对最后一次操作");
+      await reconcileControl([ds.acctStop], "stop");
+    } catch (err) { toast(`停止失败：${errMsg(err)}`, "error"); }
+    return;
+  }
   if (ds.acctToggle) {
     const card = store.accounts.get(ds.acctToggle);
     if (!card) return;
-    if ((card.active && !card.paused) || card.paused) {
+    if (card.active || card.paused || card.scheduled) {
       const action = card.paused ? "resume" : "pause";
-      await invoke("account_control", { accountId: card.id, action }).catch((e) => toast(`${card.paused ? "恢复" : "暂停"}失败：${e}`, "error"));
-      await loadAccounts();
-      return render();
+      try {
+        await invoke("account_control", { accountId: card.id, action });
+        await reconcileControl([card.id], action);
+      } catch (e) { toast(`${action === "resume" ? "恢复" : "暂停"}失败：${errMsg(e)}`, "error"); }
+      return;
     }
-    if (card.status === "login_required") return openPreview(card.id);
+    if (card.loginState === "restricted") return toast(LOGIN_STATE_LABELS.restricted, "warn");
+    if (card.loginState === "signed-out" || card.loginState === "verification") return openPreview(card.id);
     store.sendConfirm = { mode: "single", accountIds: [card.id] };
     return render();
   }
   if (ds.batchAction) {
-    const ids = [...store.selectedIds].filter((id) => store.accounts.has(id));
-    if (!ids.length) return;
-    if (ds.batchAction === "start") { store.sendConfirm = { mode: "batch", accountIds: ids }; return render(); }
+    const action = ds.batchAction;
+    const selected = visibleAccounts(store).filter(card => !card.configIssue && store.selectedIds.has(card.id));
+    const ids = selected.filter(card => {
+      const busy = card.active || card.scheduled || card.paused;
+      if (action === "start") return !busy && !card.autoReplyEnabled;
+      if (action === "pause") return busy && !card.paused;
+      if (action === "resume") return card.paused;
+      return busy || card.autoReplyEnabled;
+    }).map(card => card.id);
+    if (!ids.length) return toast("所选账号中没有可执行此操作的任务", "warn");
+    if (action === "start") { store.sendConfirm = { mode: "batch", accountIds: ids }; return render(); }
     try {
-      const results = await invoke("batch_control", { accountIds: ids, action: ds.batchAction });
-      const okCount = (results || []).filter((r) => r.ok).length;
-      toast(`批量${ds.batchAction === "pause" ? "暂停" : "停止"}完成：${okCount}/${ids.length} 成功`);
-      await loadAccounts();
-      render();
+      const results = await invoke("batch_control", { accountIds: ids, action });
+      const accepted = (results || []).filter(r => r.ok).map(r => r.account_id);
+      const errors = (results || []).filter(r => !r.ok).map(r => `${store.accounts.get(r.account_id)?.alias || r.account_id} ${r.error}`);
+      const label = { pause: "暂停", resume: "继续", stop: "停止" }[action];
+      toast(`批量${label}请求已受理 ${accepted.length}/${ids.length} ${errors.join("；")}`, errors.length ? "warn" : "ok");
+      await reconcileControl(accepted, action);
     } catch (err) { toast(`批量操作失败：${errMsg(err)}`, "error"); }
     return;
   }
-  if (ds.confirmStartSend !== undefined && store.sendConfirm) {
+  if ((ds.confirmStartSend !== undefined || ds.confirmPreview !== undefined) && store.sendConfirm) {
+    const mode = ds.confirmPreview !== undefined ? "preview" : "send";
+    const label = mode === "send" ? "自动投递" : "匹配预览";
     const ids = store.sendConfirm.accountIds;
     store.sendConfirm = null;
     render();
     try {
       if (ids.length === 1) {
-        await invoke("account_start", { accountId: ids[0], mode: "send" });
-        toast("已启动后台投递");
+        await invoke("account_start", { accountId: ids[0], mode });
+        toast(`已启动${label}`);
       } else {
-        const res = await invoke("batch_control", { accountIds: ids, action: "start", mode: "send" });
+        const res = await invoke("batch_control", { accountIds: ids, action: "start", mode });
         const okCount = (res || []).filter((r) => r.ok).length;
-        toast(`批量启动：${okCount}/${ids.length} 成功`, okCount === ids.length ? "ok" : "warn");
+        const errors = (res || []).filter((r) => !r.ok).map((r) => `${store.accounts.get(r.account_id)?.alias || r.account_id} ${r.error}`);
+        toast(`${label}启动 ${okCount}/${ids.length} ${errors.join("；")}`, okCount === ids.length ? "ok" : "warn");
       }
       await loadAccounts();
       render();
@@ -1116,27 +1477,57 @@ appEl.addEventListener("click", async (ev) => {
   if (ds.presetSub) { store.presetSubTab = ds.presetSub; return render(); }
   if (ds.cdSub) { store.configDrawerTab = ds.cdSub; return render(); }
   if (ds.saveGlobalPreset !== undefined) {
+    if (store.savingGlobalPreset) return;
+    clearTimeout(presetSaveFlashTimer);
+    store.presetSaveFlash = "";
+    syncPresetSaveUi();
+    const problem = strategyProblem(store.globalPresetDraft);
+    if (problem) return toast(problem, "error");
+    store.savingGlobalPreset = true;
+    btn.disabled = true;
     try {
+      const submitted = structuredClone(store.globalPresetDraft);
+      const config = { ...submitted, llm: structuredClone(store.globalPreset.llm) };
+      if (isResumeDraftDirty(store.resumeDrafts.global, store.globalResume?.document)) {
+        await invoke("global_preset_save", { config, validateOnly: true });
+      }
       const resumeRes = await saveDirtyResume("global");
       if (!resumeRes.ok) return;
-      await invoke("global_preset_save", { config: store.globalPresetDraft });
-      store.globalPreset = structuredClone(store.globalPresetDraft);
+      const saved = await invoke("global_preset_save", { config });
+      store.globalPreset = normalizeConfig(saved || config);
+      if (JSON.stringify(submitted) === JSON.stringify(store.globalPresetDraft)) {
+        store.globalPresetDraft = { ...structuredClone(store.globalPreset), llm: submitted.llm };
+      }
+      await loadAccounts();
       toast(resumeRes.saved ? "全局策略模板与简历画像已保存" : "全局策略模板已保存并同步至空闲账号");
       render();
       flashPresetSaved();
-    } catch (err) { toast(`保存失败：${errMsg(err)}`, "error"); }
+    } catch (err) { syncPresetSaveUi(); toast(`保存失败：${errMsg(err)}`, "error"); }
+    finally { store.savingGlobalPreset = false; btn.disabled = false; }
     return;
   }
   if (ds.saveAccountConfig !== undefined && store.configDrawerAccountId) {
+    const problem = strategyProblem(store.configDrawerDraft);
+    if (problem) return toast(problem, "error");
+    const accountId = store.configDrawerAccountId;
+    const overrides = structuredClone(store.configDrawerOverrides);
+    if (store.savingAccountConfig) return;
+    store.savingAccountConfig = true;
+    btn.disabled = true;
     try {
+      if (isResumeDraftDirty(store.resumeDrafts.account, getResumeSnapshotByScope("account")?.document)) {
+        await invoke("account_save_config", { accountId, overrides, validateOnly: true });
+        if (store.configDrawerAccountId !== accountId) return;
+      }
       const resumeRes = await saveDirtyResume("account");
-      if (!resumeRes.ok) return;
+      if (!resumeRes.ok || accountId !== store.configDrawerAccountId) return;
       await applyAccountConfigSave(
-        store.configDrawerAccountId,
-        { overrides: store.configDrawerOverrides },
+        accountId,
+        { overrides },
         resumeRes.saved ? "已保存账号独立配置与简历画像" : "已保存此账号独立配置",
       );
     } catch (err) { toast(`保存失败：${errMsg(err)}`, "error"); }
+    finally { store.savingAccountConfig = false; btn.disabled = false; }
     return;
   }
   if (ds.resetSection && store.configDrawerAccountId) {
@@ -1176,7 +1567,7 @@ appEl.addEventListener("click", async (ev) => {
     store.paceCustomMode[scope] = false;
     const preset = paceTierPreset(ds.paceTier);
     cfg.run = { ...cfg.run, ...preset };
-    syncOverride(scope, "run", preset);
+    for (const [key, value] of Object.entries(preset)) syncOverride(scope, `run.${key}`, value);
     return render();
   }
   if (ds.accToggle) {
@@ -1211,7 +1602,8 @@ appEl.addEventListener("click", async (ev) => {
     const cfg = getCfgByScope(ds.scope);
     if (cfg) {
       if (ds.stratBatchAdd !== undefined) {
-        cfg.schedule.batches.push({ id: `b-${Date.now()}`, start: "09:00", end: "10:00", platform: cfg.platform === "liepin" ? "boss" : cfg.platform, quantity: 20, rest_minutes: 30 });
+        if (ds.scope === "account" && !PLATFORM_MAP[cfg.platform]?.supportsSchedule) return;
+        cfg.schedule.batches.push({ id: `b-${Date.now()}`, start: "09:00", end: "10:00", platform: cfg.platform === "liepin" ? "boss" : cfg.platform, quantity: cfg.run?.max_sends || 1, rest_minutes: 30 });
       } else {
         cfg.schedule.batches = cfg.schedule.batches.filter((b) => b.id !== ds.stratBatchDel);
       }
@@ -1259,6 +1651,55 @@ appEl.addEventListener("click", async (ev) => {
     if (draft.profile) draft.profile[field] = removeListItem(draft.profile[field], Number(ds.resumeBulletIdx));
     return render();
   }
+  if (ds.applyDirection !== undefined) {
+    const scope = ds.scope || "global";
+    const doc = getResumeSnapshotByScope(scope)?.document;
+    const draft = ensureResumeDraft(scope);
+    const direction = resumeDirections(doc)[Number(ds.applyDirection)];
+    const cfg = getCfgByScope(scope);
+    if (!cfg || !direction || draft.text !== doc?.text || store.resumeUi[scope]?.analyzing) {
+      return toast("简历已变化，请重新分析后选择方向", "warn");
+    }
+    const changes = {
+      "search.keywords": direction.keywords,
+      "match.target_roles": [direction.role],
+      "match.title_any": direction.keywords,
+      "match.resume_any": direction.terms,
+    };
+    for (const [path, items] of Object.entries(changes)) {
+      getTagListAccessor(cfg, path).set([...items]);
+      syncOverride(scope, path, items);
+    }
+    if (scope === "account") {
+      store.configDrawerTab = "filters";
+      store.drawerAccordions.advanced = true;
+    } else {
+      store.presetSubTab = "filters";
+      store.presetAccordions.advanced = true;
+    }
+    render();
+    return toast("已填入「" + direction.role + "」，请核对筛选条件并保存");
+  }
+  if (ds.cancelAnalysis) {
+    const scope = ds.cancelAnalysis;
+    const ui = store.resumeUi[scope];
+    if (!ui?.analyzing || ui.analysisCancelling) return;
+    ui.analysisCancelling = true;
+    const cmd = scope === "account" ? "account_resume_action" : "global_resume_action";
+    const accountId = scope === "account" ? store.configDrawerAccountId : undefined;
+    render();
+    try {
+      const result = await invoke(cmd, {action:"cancelAnalysis", accountId});
+      if (result?.cancelled === false && ui.analyzing && ui.analysisDispatched) {
+        ui.analysisCancelling = false;
+        if (ui === store.resumeUi[scope]) render();
+      }
+    } catch (e) {
+      ui.analysisCancelling = false;
+      if (ui === store.resumeUi[scope]) { toast(`取消失败：${errMsg(e)}`, "error"); render(); }
+    }
+    return;
+  }
   if (ds.stratResume) {
     const scope = ds.scope || "global";
     if (ds.stratResume === "import") {
@@ -1278,19 +1719,33 @@ appEl.addEventListener("click", async (ev) => {
     if (ds.stratResume === "analyze") {
       const draft = ensureResumeDraft(scope);
       const snap = getResumeSnapshotByScope(scope);
-      if (!String(draft.text || "").trim()) return toast("请先拖入简历文件或粘贴简历正文", "warn");
-      store.resumeUi[scope].analyzing = true;
+      const editingAccount = scope === "account" ? store.configDrawerAccountId : null;
+      const ui = store.resumeUi[scope];
+      if (ui.analyzing) return;
+      ui.analysisError = "";
+      if (!String(draft.text || "").trim()) {
+        ui.analysisError = "简历正文不能为空，请先导入文件或粘贴正文";
+        return render();
+      }
+      ui.analyzing = true;
+      ui.analysisCancelling = false;
+      ui.analysisDispatched = false;
+      ui.analysisStartedAt = Date.now();
+      if (editingAccount) store.accountAnalyses.set(editingAccount, ui);
       render();
       try {
         if (draft.text !== (snap?.document?.text || "")) {
           const saved = await invoke(
             scope === "account" ? "account_resume_action" : "global_resume_action",
             scope === "account"
-              ? { action: "saveAll", accountId: store.configDrawerAccountId, text: draft.text }
-              : { action: "saveAll", text: draft.text },
+              ? { action: "saveAll", accountId: editingAccount, text: draft.text, revision: snap?.document?.revision }
+              : { action: "saveAll", text: draft.text, revision: snap?.document?.revision },
           );
+          if (scope === "account" && (editingAccount !== store.configDrawerAccountId || ui !== store.resumeUi[scope])) return;
           if (saved) syncResumeDraft(scope, saved);
         }
+        if (ui.analysisCancelling) return;
+        ui.analysisDispatched = true;
         const latestRev = getResumeSnapshotByScope(scope)?.document?.revision;
         await runResumeAction(
           scope,
@@ -1299,10 +1754,19 @@ appEl.addEventListener("click", async (ev) => {
           { errPrefix: "AI 提取画像失败", collapseRaw: true },
         );
       } catch (err) {
-        toast(`AI 提取画像失败：${errMsg(err)}`, "error");
+        if (scope === "global" || (editingAccount === store.configDrawerAccountId && ui === store.resumeUi[scope])) {
+          ui.analysisError = String(errMsg(err));
+          toast(`AI 提取画像失败：${errMsg(err)}`, "error");
+        }
       } finally {
-        store.resumeUi[scope].analyzing = false;
-        render();
+        ui.analyzing = false;
+        ui.analysisDispatched = false;
+        ui.analysisCancelling = false;
+        if (editingAccount) {
+          if (store.accountAnalyses.get(editingAccount) === ui) store.accountAnalyses.delete(editingAccount);
+          await loadAccounts();
+        }
+        if (ui === store.resumeUi[scope] || store.activeView === "accounts") render();
       }
       return;
     }
@@ -1312,31 +1776,58 @@ appEl.addEventListener("click", async (ev) => {
   // History actions
   if (ds.historySub) {
     store.historySubTab = ds.historySub;
-    if (ds.historySub === "greetings" && store.historyAccountId) {
-      store.greetingsData = await invoke("account_greetings_list", { accountId: store.historyAccountId }).catch(() => ({ items: [], total: 0 }));
-    }
+    if (ds.historySub === "deliveries") await loadDeliveries();
+    if (ds.historySub === "greetings") await loadGreetings();
     return render();
   }
-  if (ds.historyStatus !== undefined) { store.historyStatus = store.historyStatus === ds.historyStatus ? "" : ds.historyStatus; return render(); }
-  if (ds.historyIdx !== undefined) { store.historyDetail = filterDeliveries(store, true)[Number(ds.historyIdx)] || null; return render(); }
-  if (ds.exportCsv !== undefined) { const saved = await invoke("export_history_csv", { accountId: store.historyAccountId || undefined }).catch(() => null); if (saved) toast(`已导出：${saved}`); return; }
+  if (ds.historyPage !== undefined) { await loadDeliveries(Number(ds.historyPage)); return render(); }
+  if (ds.historyStatus !== undefined) { store.historyStatus = store.historyStatus === ds.historyStatus ? "" : ds.historyStatus; await loadDeliveries(); return render(); }
+  if (ds.historyIdx !== undefined) { store.historyDetail = structuredClone(filterDeliveries(store, true)[Number(ds.historyIdx)] || null); return render(); }
+  if (ds.exportCsv !== undefined) {
+    try {
+      const saved = await invoke("export_history_csv", historyFilters());
+      if (saved) toast(`已导出：${saved}`);
+    } catch (err) { toast(`导出投递记录失败：${errMsg(err)}`, "error"); }
+    return;
+  }
   if (ds.refreshGreetings !== undefined && store.historyAccountId) {
-    store.greetingsData = await invoke("account_greetings_list", { accountId: store.historyAccountId }).catch(() => ({ items: [], total: 0 }));
+    await loadGreetings();
     return render();
   }
-  if (ds.resolveStatus) {
-    const note = appEl.querySelector("[data-resolve-note]")?.value?.trim() || "";
-    if (!note) return toast("请填写人工核对说明", "warn");
-    await invoke("account_resolve_delivery", { accountId: ds.resolveAccount, jobId: ds.resolveJob, status: ds.resolveStatus, note }).catch((e) => toast(`登记失败：${e}`, "error"));
-    store.historyDetail = null;
-    await loadDeliveries();
-    return render();
-  }
-  if (ds.verifyJob) {
-    await invoke("account_start", { accountId: ds.verifyAccount, mode: "verify", jobId: ds.verifyJob }).catch((e) => toast(`核对失败：${e}`, "error"));
-    store.historyDetail = null;
-    await loadAccounts();
-    return openPreview(ds.verifyAccount, { attachOnly: true });
+  if (ds.resolveStatus || ds.verifyJob) {
+    const target = store.historyDetail;
+    if (!target || target.busy) return;
+    const { account_id: accountId, job_id: jobId } = target;
+    const resolving = !!ds.resolveStatus;
+    if (jobId !== (ds.resolveJob || ds.verifyJob) || accountId !== (ds.resolveAccount || ds.verifyAccount)) {
+      return toast("记录已变化，请重新打开详情", "warn");
+    }
+    const note = target.reviewDraft?.trim() || "";
+    if (resolving && !note) return toast("请填写人工核对说明", "warn");
+    target.busy = true;
+    render();
+    try {
+      if (resolving) {
+        await invoke("account_resolve_delivery", { accountId, jobId, status: ds.resolveStatus, note });
+        if (store.historyDetail === target) store.historyDetail = null;
+        toast("已记录人工核对结果");
+        await Promise.all([loadDeliveries(store.historyOffset), loadAccounts()]);
+        if (!store.deliveriesData.items?.length && store.historyOffset) await loadDeliveries(0);
+      } else {
+        await invoke("account_start", { accountId, mode: "verify", jobId });
+        await loadAccounts();
+        if (store.historyDetail === target) {
+          store.historyDetail = null;
+          await openPreview(accountId, { attachOnly: true });
+        }
+      }
+    } catch (err) {
+      toast(`${resolving ? "登记" : "核对"}失败：${errMsg(err)}`, "error");
+    } finally {
+      target.busy = false;
+      render();
+    }
+    return;
   }
   if (ds.openJobUrl && ds.openJobAccount) {
     store.historyDetail = null;
@@ -1347,33 +1838,42 @@ appEl.addEventListener("click", async (ev) => {
 
   // Replies
   if (ds.replySelect) {
-    store.replySelectedJobId = ds.replySelect;
-    store.replyConversation = await invoke("account_reply_conversation", { accountId: ds.replyAcct, jobId: ds.replySelect }).catch(() => null);
+    store.replySelectedKey = conversationKey(ds.replyAcct, ds.replySelect);
+    render();
+    await loadSelectedConversation();
     return render();
   }
-  if (ds.replyRead) {
-    await invoke("account_reply_action", { accountId: ds.replyAcct, action: "read", jobId: ds.replyRead }).catch((e) => toast(`读取失败：${e}`, "error"));
-    store.replyConversation = await invoke("account_reply_conversation", { accountId: ds.replyAcct, jobId: ds.replyRead }).catch(() => null);
+  if (ds.replyAuto) {
+    const c = currentContact(store);
+    if (!c?.confirmed || c.account_id !== ds.replyAcct || c.job_id !== ds.replyAuto) {
+      return toast("当前会话已变化，请重新选择", "warn");
+    }
+    store.autoReplyConfirm = { accountId: c.account_id, jobId: c.job_id, alias: c.account_alias,
+      title: c.title, company: c.company, platform: c.platform };
     return render();
   }
-  if (ds.replyGenerate) {
-    const res = await invoke("account_reply_action", { accountId: ds.replyAcct, action: "generate", jobId: ds.replyGenerate }).catch((e) => { toast(`生成失败：${e}`, "error"); return null; });
-    if (res?.draft?.message) store.replyDraftText = res.draft.message;
-    return render();
+  if (ds.confirmAutoReply !== undefined && store.autoReplyConfirm) {
+    return runAutoReply(store.autoReplyConfirm, !!appEl.querySelector("[data-auto-independent]")?.checked);
   }
-  if (ds.replySend) {
-    const msg = appEl.querySelector("[data-reply-draft]")?.value?.trim() || "";
-    if (!msg) return toast("请输入回复内容", "warn");
-    await invoke("account_reply_action", { accountId: ds.replyAcct, action: "send", jobId: ds.replySend, message: msg }).catch((e) => toast(`发送失败：${e}`, "error"));
-    store.replyDraftText = "";
-    toast("回复已提交");
-    await loadReplies();
-    return render();
-  }
+  if (ds.replyRead) return runReplyAction(ds.replyAcct, ds.replyRead, "read");
+  if (ds.replyGenerate) return runReplyAction(ds.replyAcct, ds.replyGenerate, "generate");
+  if (ds.replySend) return runReplyAction(ds.replyAcct, ds.replySend, "send");
 
   // Logs & Settings
   if (ds.refreshLogs !== undefined) { await loadLogs(); return render(); }
-  if (ds.exportDiag !== undefined) { const saved = await invoke("export_diagnostics_json", { accountId: store.logAccountId || undefined }).catch(() => null); if (saved) toast(`已导出诊断：${saved}`); return; }
+  if (ds.exportDiag !== undefined) {
+    const account = store.accounts.get(store.logAccountId);
+    const latest = (store.logsData?.items || []).find((row) =>
+      row.run_id && row.account_id && (!store.logAccountId || row.account_id === store.logAccountId));
+    const runId = account?.runId || latest?.run_id;
+    const accountId = account?.id || latest?.account_id;
+    if (!accountId || !runId) return toast("暂无可导出的任务记录，请选择有运行记录的账号", "warn");
+    try {
+      const saved = await invoke("export_diagnostics_json", { accountId, runId });
+      if (saved) toast(`已导出任务 ${runId} 的诊断：${saved}`);
+    } catch (err) { toast(`导出诊断失败：${errMsg(err)}`, "error"); }
+    return;
+  }
   if (ds.aiPreset) {
     const p = AI_PRESETS.find((x) => x.id === ds.aiPreset);
     if (p && store.globalPresetDraft) {
@@ -1430,27 +1930,31 @@ appEl.addEventListener("click", async (ev) => {
     return;
   }
   if (ds.llmTest !== undefined) {
-    if (store.llmTesting || !store.globalPresetDraft) return;
-    const llmCfg = store.globalPresetDraft.llm;
+    if (store.llmTesting || store.llmSaving || !store.globalPresetDraft) return;
+    const llmCfg = structuredClone(store.globalPresetDraft.llm);
+    const key = pendingKey(llmCfg);
+    const stillCurrent = () => store.globalPresetDraft?.llm &&
+      JSON.stringify(llmCfg) === JSON.stringify(store.globalPresetDraft.llm) && key === pendingKey(llmCfg);
     store.llmTesting = true;
     store.llmTestStatus = null;
     store.llmModelMenuOpen = false;
     render();
     try {
-      await persistLlmDraftKey(llmCfg);
-      if (!isOllamaConfig(llmCfg, store.llm)) store.llmKeyDraft = "";
       const t0 = performance.now();
       const res = await invoke("llm_action", {
         action: "test_models",
+        apiKey: key || undefined,
         provider: llmCfg.provider,
         baseUrl: llmCfg.base_url,
         apiKeyEnv: llmCfg.api_key_env,
         model: llmCfg.model,
       });
+      if (!stillCurrent()) return;
       const models = normalizeModelNames(res?.models);
       store.fetchedModels = models;
       store.llmTestStatus = { ok: true, latencyMs: Math.max(1, Math.round(performance.now() - t0)), count: models.length };
     } catch (e) {
+      if (!stillCurrent()) return;
       const rawMsg = String(errMsg(e) || "请求失败").replace(/^Error:\s*/i, "");
       store.llmTestStatus = { ok: false, error: rawMsg.length > 52 ? `${rawMsg.slice(0, 52)}…` : rawMsg };
     } finally {
@@ -1460,11 +1964,21 @@ appEl.addEventListener("click", async (ev) => {
     return;
   }
   if (ds.saveAllSettings !== undefined && store.globalPresetDraft) {
-    const llmCfg = store.globalPresetDraft.llm;
+    if (store.llmSaving || store.llmTesting || store.configFileBusy) return;
+    const llmCfg = structuredClone(store.globalPresetDraft.llm);
+    if (!Number.isInteger(llmCfg.context_messages) || llmCfg.context_messages < 2 || llmCfg.context_messages > 50) {
+      return toast("上下文条数请填写 2 至 50 的整数", "error");
+    }
+    if (!Number.isFinite(llmCfg.temperature) || llmCfg.temperature < 0 || llmCfg.temperature > 2) {
+      return toast("Temperature 请填写 0 至 2 的数字", "error");
+    }
+    const key = pendingKey(llmCfg);
+    store.llmSaving = true;
+    syncSettingsHeaderState();
     try {
-      await persistLlmDraftKey(llmCfg);
       const res = await invoke("llm_action", {
         action: "save_settings",
+        apiKey: key || undefined,
         provider: llmCfg.provider,
         baseUrl: llmCfg.base_url,
         apiKeyEnv: llmCfg.api_key_env,
@@ -1475,11 +1989,12 @@ appEl.addEventListener("click", async (ev) => {
       });
       if (res) store.llm = { ...store.llm, ...res };
       if (store.globalPreset) store.globalPreset.llm = structuredClone(llmCfg);
-      store.llmKeyDraft = "";
+      if (pendingKey(llmCfg) === key) store.llmKeyDraft = "";
       store.llmSavedSnapshot = buildAiSnapshot(llmCfg, store.llm);
       render();
       flashSettingsSaved("saved");
     } catch (e) { toast(`保存失败：${errMsg(e)}`, "error"); }
+    finally { store.llmSaving = false; syncSettingsHeaderState(); }
     return;
   }
   if (ds.setTheme) { applyTheme(ds.setTheme); render(); return flashSettingsSaved("auto"); }
@@ -1523,7 +2038,7 @@ appEl.addEventListener("click", async (ev) => {
     try {
       const created = await invoke("account_create", {
         platform: m.platform,
-        alias: (m.alias || "").trim() || undefined,
+        alias: accountAlias(m.platform, m.alias),
         note: "内置视口扫码登录",
       });
       store.sessionImportModal = null;
@@ -1537,15 +2052,47 @@ appEl.addEventListener("click", async (ev) => {
     }
     return;
   }
-  if (ds.openData !== undefined) { await invoke("open_data_dir").catch(() => {}); return toast("已打开 ./data 目录"); }
+  if (ds.openData !== undefined) {
+    try { await invoke("open_data_dir"); toast("已打开数据目录"); }
+    catch (err) { toast(`打开数据目录失败：${errMsg(err)}`, "error"); }
+    return;
+  }
   if (ds.openUpdateModal !== undefined && store.updateInfo) { store.updateError = ""; store.updateModalOpen = true; return render(); }
   if (ds.checkUpdate !== undefined) return checkAppUpdate({ silent: false });
   if (ds.applyUpdate !== undefined) return applyAppUpdate({ openOnly: false });
   if (ds.openReleasePage !== undefined) return applyAppUpdate({ openOnly: true });
-  if (ds.exportConfig !== undefined) { const p = await invoke("export_config_json").catch(() => null); if (p) toast(`已导出：${p}`); return; }
-  if (ds.importConfig !== undefined) {
-    const c = await invoke("import_config_json").catch(() => null);
-    if (c) { store.globalPresetDraft = normalizeConfig(c); toast("配置已导入"); render(); }
+  if (ds.exportConfig !== undefined || ds.importConfig !== undefined) {
+    if (store.configFileBusy) return;
+    const importing = ds.importConfig !== undefined;
+    if (importing && (store.savingGlobalPreset || store.llmTesting || store.llmSaving)) {
+      return toast("请等保存或 AI 测试完成后再导入", "warn");
+    }
+    store.configFileBusy = true;
+    try {
+      if (!importing) {
+        const path = await invoke("export_config_json");
+        if (path) toast(`已导出：${path}`);
+        return;
+      }
+      const keepDraft = isAiDirty(store);
+      const draft = store.globalPresetDraft?.llm;
+      const c = await invoke("import_config_json");
+      if (!c) return;
+      store.globalPreset = normalizeConfig(c);
+      store.globalPresetDraft = structuredClone(store.globalPreset);
+      store.llmTestStatus = null;
+      store.llmModelMenuOpen = false;
+      await Promise.all([loadAccounts(), loadLlmStatus()]);
+      store.llmSavedSnapshot = buildAiSnapshot(store.globalPreset.llm, store.llm);
+      if (keepDraft && draft) store.globalPresetDraft.llm = draft;
+      toast(keepDraft ? "配置已导入，未保存的 AI 草稿已保留" : "配置已导入");
+      render();
+    } catch (err) {
+      toast(`配置${importing ? "导入" : "导出"}失败：${errMsg(err)}`, "error");
+    } finally {
+      store.configFileBusy = false;
+    }
+    return;
   }
 });
 
@@ -1553,11 +2100,23 @@ appEl.addEventListener("click", async (ev) => {
 appEl.addEventListener("input", (ev) => {
   const el = ev.target;
   const ds = el.dataset || {};
+  if (ds.resolveNote !== undefined && store.historyDetail) { store.historyDetail.reviewDraft = el.value; return; }
+  if (ds.addAlias !== undefined) { store.addAccountAlias = el.value; return; }
+  if (ds.addNote !== undefined) { store.addAccountNote = el.value; return; }
   if (ds.paletteInput !== undefined) { store.paletteQuery = el.value; return render(); }
   if (ds.filterQ !== undefined) { store.filters.q = el.value; return; }
   if (ds.historySearch !== undefined) { store.historySearch = el.value; return; }
   if (ds.replySearch !== undefined) { store.replySearch = el.value; return; }
-  if (ds.replyDraft !== undefined) { store.replyDraftText = el.value; return; }
+  if (ds.replyDraft !== undefined) {
+    const session = replySession(store, ds.replyAcct, ds.replyJob);
+    session.text = el.value;
+    const auto = el.closest(".chat-composer")?.querySelector("[data-reply-auto]");
+    if (auto) auto.disabled = !!session.busy || !!session.text.trim() || !(store.llm?.configured || isOllamaConfig(store.globalPreset?.llm,store.llm)) || !!store.accounts.get(ds.replyAcct)?.active || !!store.accounts.get(ds.replyAcct)?.autoReplyEnabled;
+    const send = el.closest(".chat-composer")?.querySelector("[data-reply-send]");
+    if (send) send.disabled = !!session.busy || !session.fresh || !session.context?.canReply
+      || !session.context?.fingerprint || !session.text.trim();
+    return;
+  }
   if (ds.logSearch !== undefined) { store.logSearch = el.value; return; }
   if (ds.sessionAlias !== undefined && store.sessionImportModal) { store.sessionImportModal.alias = el.value; return; }
   if (ds.sessionCdpPort !== undefined && store.sessionImportModal) { store.sessionImportModal.cdpPort = el.value; return; }
@@ -1575,7 +2134,7 @@ appEl.addEventListener("input", (ev) => {
   if (ds.llmKeyInput !== undefined) { store.llmKeyDraft = el.value; return syncSettingsHeaderState(); }
   if (ds.llmField && store.globalPresetDraft) { store.globalPresetDraft.llm[ds.llmField] = el.value; return syncSettingsHeaderState(); }
   if (ds.llmNum && store.globalPresetDraft) {
-    if (el.value !== "") store.globalPresetDraft.llm[ds.llmNum] = Number(el.value);
+    store.globalPresetDraft.llm[ds.llmNum] = el.value === "" ? "" : Number(el.value);
     return syncSettingsHeaderState();
   }
 
@@ -1583,6 +2142,10 @@ appEl.addEventListener("input", (ev) => {
   if (ds.stratResumeText !== undefined) {
     const draft = ensureResumeDraft(scope);
     draft.text = el.value;
+    if (store.resumeUi[scope].analysisError) {
+      store.resumeUi[scope].analysisError = "";
+      el.closest("[data-resume-workspace]")?.querySelector("[data-resume-error]")?.remove();
+    }
     const counter = el.closest(".resume-raw-drawer")?.querySelector(".rrd-label em");
     if (counter) counter.textContent = `${el.value.length.toLocaleString()} / 60,000 字`;
     return syncPresetSaveUi();
@@ -1616,13 +2179,14 @@ appEl.addEventListener("input", (ev) => {
   const cfg = getCfgByScope(scope);
   if (!cfg) return;
   if (ds.tagInput !== undefined) {
-    if (!ev.isComposing && /[，,\n]/.test(el.value)) {
-      const parts = el.value.split(/[，,\n]/);
+    if (!ev.isComposing && /[，,、；;\n]/.test(el.value)) {
+      const parts = el.value.split(/[，,、；;\n]/);
       const tail = parts.pop() || "";
       commitTagsFromText(el, parts.join(","), { remainder: tail });
     }
     return;
   }
+  if (ds.stratBatchId && ds.batchKey) return editBatch(el, scope, cfg);
   if (ds.paceDelay && el.value !== "") {
     const [field, idxStr] = ds.paceDelay.split(":");
     const num = Number(el.value);
@@ -1637,9 +2201,19 @@ appEl.addEventListener("input", (ev) => {
     cfg.run.cooldown_every = parseLeadingZeroSafeInt(el.value, 1);
     return syncOverride(scope, "run.cooldown_every", cfg.run.cooldown_every);
   }
+  if (["max_jobs", "max_scrolls"].includes(ds.searchLimit)) {
+    const v = el.value === "" ? null : Number(el.value);
+    cfg.search[ds.searchLimit] = v;
+    syncOverride(scope, `search.${ds.searchLimit}`, v);
+    return;
+  }
   if (ds.stratRun) {
-    const v = el.value === "" ? null : parseLeadingZeroSafeInt(el.value, 0);
+    const v = el.value === "" ? null : Number(el.value);
     cfg.run[ds.stratRun] = v;
+    if (ds.stratRun === "daily_limit") {
+      cfg.run.daily_limit_custom = v != null;
+      syncOverride(scope, "run.daily_limit_custom", cfg.run.daily_limit_custom);
+    }
     syncOverride(scope, `run.${ds.stratRun}`, v);
   }
   if (ds.stratTemplate !== undefined) {
@@ -1659,9 +2233,7 @@ appEl.addEventListener("input", (ev) => {
     updateRuleSummaries(scope);
   }
   if (ds.filterKey) {
-    cfg.search.filters[ds.filterKey] = el.value;
-    syncOverride(scope, `search.filters.${ds.filterKey}`, el.value);
-    updateRuleSummaries(scope);
+    setPlatformFilter(cfg, scope, ds.filterKey, el.value);
   }
 });
 
@@ -1686,7 +2258,7 @@ appEl.addEventListener("keydown", (ev) => {
     return;
   }
   if (el?.dataset?.tagInput === undefined || ev.isComposing) return;
-  if (ev.key === "Enter" || ev.key === "," || ev.key === "，") {
+  if (["Enter", ",", "，", "、", ";", "；"].includes(ev.key)) {
     ev.preventDefault();
     commitTagsFromText(el, el.value);
     return;
@@ -1716,6 +2288,10 @@ appEl.addEventListener("blur", (ev) => {
 appEl.addEventListener("change", async (ev) => {
   const el = ev.target;
   const ds = el.dataset || {};
+  if (ds.autoIndependent !== undefined && store.autoReplyConfirm) {
+    store.autoReplyConfirm.independentQuota = el.checked;
+    return;
+  }
   if (ds.resumeFileInput !== undefined) {
     const file = el.files?.[0];
     el.value = "";
@@ -1749,24 +2325,27 @@ appEl.addEventListener("change", async (ev) => {
     }
     return syncSettingsHeaderState();
   }
-  if (ds.filterQ !== undefined || ds.historySearch !== undefined || ds.replySearch !== undefined || ds.logSearch !== undefined) return render();
+  if (ds.historySearch !== undefined) { await loadDeliveries(); return render(); }
+  if (ds.replySearch !== undefined) { await loadSelectedConversation(); return render(); }
+  if (ds.logSearch !== undefined) { await loadLogs(); return render(); }
+  if (ds.filterQ !== undefined) return render();
   if (ds.filterPlatform !== undefined) { store.filters.platform = el.value; return render(); }
   if (ds.filterStatus !== undefined) { store.filters.status = el.value; return render(); }
   if (ds.selectAll !== undefined) {
-    for (const a of visibleAccounts(store)) { if (el.checked) store.selectedIds.add(a.id); else store.selectedIds.delete(a.id); }
+    for (const a of visibleAccounts(store)) { if (el.checked && !a.configIssue) store.selectedIds.add(a.id); else store.selectedIds.delete(a.id); }
     return render();
   }
   if (ds.selectAccount) { if (el.checked) store.selectedIds.add(ds.selectAccount); else store.selectedIds.delete(ds.selectAccount); return render(); }
   if (ds.historyAccount !== undefined) {
     store.historyAccountId = el.value;
     if (store.historySubTab === "greetings") {
-      store.greetingsData = el.value ? (await invoke("account_greetings_list", { accountId: el.value }).catch(() => ({ items: [], total: 0 }))) : { items: [], total: 0 };
+      await loadGreetings();
     } else await loadDeliveries();
     return render();
   }
   if (ds.historyPlatform !== undefined) { store.historyPlatform = el.value; await loadDeliveries(); return render(); }
-  if (ds.historyStatusSelect !== undefined) { store.historyStatus = el.value; return render(); }
-  if (ds.replyAccount !== undefined) { store.replyAccountId = el.value; store.replySelectedJobId = ""; await loadReplies(); return render(); }
+  if (ds.historyStatusSelect !== undefined) { store.historyStatus = el.value; await loadDeliveries(); return render(); }
+  if (ds.replyAccount !== undefined) { store.replyAccountId = el.value; store.replySelectedKey = ""; await loadReplies(); return render(); }
   if (ds.logAccount !== undefined) { store.logAccountId = el.value; await loadLogs(); return render(); }
   if (ds.logLevel !== undefined) { store.logLevel = el.value; await loadLogs(); return render(); }
   if (ds.sessionPlatform !== undefined && store.sessionImportModal) { store.sessionImportModal.platform = el.value; return render(); }
@@ -1799,17 +2378,30 @@ appEl.addEventListener("change", async (ev) => {
     return syncOverride(scope, "run.cooldown_every", val);
   }
   if (ds.cityProvince !== undefined) {
-    if (el.value === "全国") cfg.search.city = "全国";
-    else {
-      const f = (store.regions.provinces || []).find((p) => p.name === el.value);
-      if (f?.cities?.length) cfg.search.city = f.cities[0];
+    const province = (store.regions.provinces || []).find(p => p.name === el.value);
+    return setCity(scope, cfg, el.value === "全国" ? "全国" : province?.cities?.[0]);
+  }
+  if (ds.cityValue !== undefined) return setCity(scope, cfg, el.value);
+  if (ds.stratMsgMode !== undefined) {
+    if (el.value !== "custom" && !cfg.message.template?.trim()) {
+      const previous = scope === "account" ? store.configDrawerSnapshot?.effectiveConfig : store.globalPreset;
+      cfg.message.template = previous?.message?.template || store.globalPreset?.message?.template || "";
+      syncOverride(scope, "message.template", cfg.message.template);
+      toast("未使用空模板，已保留上次保存的招呼模板");
     }
-    syncOverride(scope, "search.city", cfg.search.city);
+    cfg.message.mode = el.value;
+    syncOverride(scope, "message.mode", el.value);
     return render();
   }
-  if (ds.cityValue !== undefined) { cfg.search.city = el.value; syncOverride(scope, "search.city", el.value); return render(); }
-  if (ds.stratMsgMode !== undefined) { cfg.message.mode = el.value; syncOverride(scope, "message.mode", el.value); return render(); }
-  if (ds.stratMsgToggle) { cfg.message[ds.stratMsgToggle] = el.checked; syncOverride(scope, `message.${ds.stratMsgToggle}`, el.checked); return render(); }
+  if (ds.stratMsgToggle) {
+    cfg.message[ds.stratMsgToggle] = el.checked;
+    syncOverride(scope, `message.${ds.stratMsgToggle}`, el.checked);
+    if (ds.stratMsgToggle === "job58_greeting" && el.checked && cfg.message.mode === "platform") {
+      cfg.message.mode = "custom";
+      syncOverride(scope, "message.mode", "custom");
+    }
+    return render();
+  }
   if (ds.stratMatchUnknown !== undefined) { cfg.match.unknown_salary = el.value; syncOverride(scope, "match.unknown_salary", el.value); return updateRuleSummaries(scope); }
   if (ds.bizEnabled !== undefined) {
     cfg.match.business ||= { enabled: false, include_any: [], exclude: [] };
@@ -1834,18 +2426,9 @@ appEl.addEventListener("change", async (ev) => {
     return updateRuleSummaries(scope);
   }
   if (ds.filterKey && el.tagName === "SELECT") {
-    cfg.search.filters[ds.filterKey] = el.value;
-    syncOverride(scope, `search.filters.${ds.filterKey}`, el.value);
-    return updateRuleSummaries(scope);
+    return setPlatformFilter(cfg, scope, ds.filterKey, el.value);
   }
-  if (ds.stratBatchId && ds.batchKey) {
-    const b = cfg.schedule.batches.find((x) => x.id === ds.stratBatchId);
-    if (b) {
-      b[ds.batchKey] = ["quantity", "rest_minutes"].includes(ds.batchKey) ? parseLeadingZeroSafeInt(el.value, 0) : el.value;
-      syncOverride(scope, "schedule.batches", cfg.schedule.batches);
-      render();
-    }
-  }
+  if (ds.stratBatchId && ds.batchKey) return editBatch(el, scope, cfg);
 });
 
 // Keyboard shortcuts
@@ -1865,6 +2448,8 @@ window.addEventListener("keydown", (ev) => {
     [store.addAccountOpen, "addAccount"],
     [store.removeAccountId, "removeAccount"],
     [store.sendConfirm, "sendConfirm"],
+    [store.scheduleConfirm, "scheduleConfirm"],
+    [store.autoReplyConfirm, "autoReplyConfirm"],
     [store.historyDetail, "historyDetail"],
   ]) {
     if (open) return closeModal(name);
@@ -1967,6 +2552,12 @@ async function handleAppEvent(ev) {
     } catch (err) { toast(`探测浏览器窗口失败：${errMsg(err)}`, "error"); }
     return;
   }
+  if (ev.type === "task_event" && ev.payload?.type === "lagged") { await loadAccounts(); return render(); }
+  if (ev.type === "schedule" || ev.type === "auto_reply") {
+    await loadAccounts();
+    if (store.activeView === "accounts" || store.configDrawerAccountId === acctId) render();
+    return;
+  }
   if (ev.type === "accounts_changed") { await loadAccounts(); await syncHolidayState(); return render(); }
   if (ev.type === "browser_state" && acctId) {
     const card = store.accounts.get(acctId);
@@ -1974,6 +2565,7 @@ async function handleAppEvent(ev) {
     if (card && nextLogin !== undefined) {
       const changed = applyLoginStateToCard(card, nextLogin);
       if (changed) {
+        invalidateAccountRead();
         queueCardPatch(acctId);
         if (store.previewAccountId === acctId) render();
       }
@@ -1987,7 +2579,7 @@ async function handleAppEvent(ev) {
       card.browser = { ...card.browser, ...ev.payload };
       if (ev.payload?.loginState !== undefined) {
         loginChanged = applyLoginStateToCard(card, ev.payload.loginState);
-        if (loginChanged) queueCardPatch(acctId);
+        if (loginChanged) { invalidateAccountRead(); queueCardPatch(acctId); }
       }
     }
     if (store.previewAccountId === acctId || loginChanged) render();
@@ -1997,23 +2589,49 @@ async function handleAppEvent(ev) {
     const p = ev.payload?.event || ev.payload || {};
     const card = store.accounts.get(acctId);
     if (!card) return;
+    if (p.type === "run_started" || p.type === "run_finished" ||
+        (p.type === "run_updated" && card.rawStatus !== p.status)) invalidateAccountRead();
     if (p.type === "run_started") {
-      card.active = true; card.paused = false; card.status = "running"; card.startedAt = ev.ts || new Date().toISOString();
+      const jobs = ["send","preview"].includes(p.mode);
+      Object.assign(card, {
+        active: true, paused: false, status: "running", rawStatus: "running",
+        runId: p.run_id, mode: p.mode, startedAt: ev.ts || new Date().toISOString(),
+        target: p.mode === "preview" ? 0 : card.maxSends,
+        ...(jobs ? {sent:0, matched:0, scanned:0, attempts:0, pct:0} : {}),
+        lastNote: "任务已启动",
+      });
+      if (store.activeView === "accounts") render();
     } else if (p.type === "run_updated") {
-      card.scanned = p.scanned ?? card.scanned;
-      card.matched = p.matched ?? card.matched;
-      card.sent = p.sent ?? card.sent;
-      card.lastNote = p.note ?? card.lastNote;
+      if (["send","preview"].includes(card.mode)) {
+        card.scanned = p.scanned ?? card.scanned;
+        card.matched = p.matched ?? card.matched;
+        card.sent = p.sent ?? card.sent;
+      }
+      card.lastNote = p.note || card.lastNote;
+      card.rawStatus = p.status;
+      const wasPaused = card.paused;
       card.paused = p.status === "paused";
-      card.active = ["running", "starting"].includes(p.status);
+      card.active = ["running", "starting", "paused"].includes(p.status);
       card.status = p.status === "completed" ? "completed" : card.paused ? "paused" : card.active ? "running" : card.status;
-      if (card.target > 0) card.pct = Math.min(100, Math.round((card.sent / card.target) * 100));
+      if (wasPaused !== card.paused && (store.previewAccountId === acctId || store.activeView === "accounts")) render();
+    } else if (p.type === "progress") {
+      if (!["send", "preview"].includes(card.mode)) return;
+      if (card.mode === "send") card.attempts = p.current;
+      if (p.total) card.target = p.total;
+      if (card.target > 0) card.pct = Math.min(100, Math.round((p.current / card.target) * 100));
     } else if (p.type === "run_finished") {
       card.active = false; card.paused = false;
-      card.status = p.status === "completed" ? "completed" : p.status === "needs_attention" ? "needs_attention" : "idle";
+      card.rawStatus = p.status;
+      card.status = p.status === "completed" ? "completed" : ["needs_attention", "failed"].includes(p.status) ? "needs_attention" : "idle";
       card.lastNote = p.note ?? card.lastNote;
+      if (card.mode === "preview" && p.status === "completed") card.pct = 100;
+      if (card.status === "needs_attention") toast(`${card.alias}：${card.lastNote}`, "warn");
+      if (store.activeView === "history") await loadDeliveries();
+      await loadAccounts();
+      if (["accounts", "history"].includes(store.activeView)) render();
     } else if (p.type === "log" && p.message) {
-      store.logsData.items.unshift({ id: `live-${Date.now()}`, account_id: acctId, account_alias: card.alias, platform: card.platform, time: p.time || ev.ts, level: p.level || "info", kind: p.kind || "task", message: p.message });
+      if (store.logAccountId && store.logAccountId !== acctId) return;
+      store.logsData.items.unshift({ id: `live-${Date.now()}`, run_id: p.run_id, account_id: acctId, account_alias: card.alias, platform: card.platform, job_id: p.job_id, time: p.time || ev.ts, level: p.level || "info", kind: p.kind || "task", message: p.message });
       if (store.logsData.items.length > 300) store.logsData.items.length = 300;
       if (store.activeView === "logs") render();
       return;
@@ -2027,6 +2645,23 @@ async function boot() {
   initGlobalTooltip();
   applyTheme(store.themePref);
   applyPrivacy(store.privacyMasked);
+  const issue = isTauri() ? await invoke("startup_issue") : null;
+  if (issue) {
+    appEl.innerHTML = `<main class="subpage" data-startup-error>
+      <section class="surface-panel">
+        <div class="empty-state">
+          <h2>未能打开本地工作台</h2>
+          <p>${esc(issue)}</p>
+          <p>未启动投递。请先备份数据目录，检查相应文件或恢复可用副本后重新启动。</p>
+          <div class="row-actions">
+            <button type="button" class="btn sm" data-open-data>打开数据目录</button>
+            <button type="button" class="btn sm primary" data-win-cmd="close" data-exit-recovery>关闭</button>
+          </div>
+        </div>
+      </section></main>`;
+    await invoke("close_splashscreen");
+    return;
+  }
   try { const r = await fetch("./data/regions.json"); if (r.ok) store.regions = await r.json(); } catch {}
   await Promise.all([loadAccounts(), loadGlobalPreset(), loadLlmStatus()]);
   if (store.globalPresetDraft?.llm) store.llmSavedSnapshot = buildAiSnapshot(store.globalPresetDraft.llm, store.llm);
@@ -2036,7 +2671,36 @@ async function boot() {
   await listenNativeDragDrop(handleNativeFileDrag);
   if (isTauri()) setTimeout(() => checkAppUpdate({ silent: true }), 3000);
 
+  // The store counts reservations by the machine's local calendar day.
+  // Refresh after midnight or sleep even when no task event is emitted.
+  let displayedDay = new Date().toDateString();
+  let refreshingDay = false;
+  let retryDayAfter = 0;
+  async function refreshLocalDay() {
+    const current = new Date().toDateString();
+    if (current === displayedDay || refreshingDay || Date.now() < retryDayAfter) return;
+    refreshingDay = true;
+    try {
+      await loadAccounts();
+      displayedDay = current;
+      retryDayAfter = 0;
+      if (store.sendConfirm || store.scheduleConfirm) render();
+      else if (store.activeView === "accounts") {
+        for (const id of store.accounts.keys()) queueCardPatch(id);
+      }
+    } catch (err) {
+      retryDayAfter = Date.now() + 30000;
+      toast(`跨日刷新额度失败，将自动重试：${errMsg(err)}`, "warn");
+    } finally { refreshingDay = false; }
+  }
+  window.addEventListener("focus", refreshLocalDay);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshLocalDay(); });
   setInterval(() => {
+    refreshLocalDay();
+    for (const elem of appEl.querySelectorAll("[data-analysis-elapsed]")) {
+      const started = store.resumeUi[elem.dataset.analysisElapsed]?.analysisStartedAt;
+      if (started) elem.textContent = formatElapsed(started);
+    }
     if (store.activeView !== "accounts") return;
     for (const card of store.accounts.values()) {
       if (!card.active || card.paused) continue;
@@ -2088,7 +2752,7 @@ async function boot() {
     const dz = resolveActiveResumeDropzone();
     clearDropzoneStates();
     if (!dz) return;
-    if (dz.dataset.locked === "1") return toast("请先停止或暂停该账号任务，再拖入导入简历", "warn");
+    if (dz.dataset.locked === "1") return toast("请先停止该账号任务，再拖入导入简历", "warn");
     const files = [...(ev.dataTransfer?.files || [])];
     if (!files.length) return;
     const picked = files.find((f) => RESUME_EXT_RE.test(f.name || ""));

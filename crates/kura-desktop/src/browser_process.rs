@@ -285,7 +285,7 @@ pub fn candidate_profiles(win: &PickedWindowInfo) -> Result<Vec<ProfileDir>, Ses
             Some((mtime_key(&db), make_profile_dir(&user_data_dir, dir, db)))
         })
         .collect();
-    scanned.sort_by(|a, b| b.0.cmp(&a.0));
+    scanned.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     for (_, cand) in scanned {
         push_unique(cand);
     }

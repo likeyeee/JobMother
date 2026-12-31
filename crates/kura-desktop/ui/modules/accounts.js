@@ -7,6 +7,7 @@ const CARD_STATUS_META = {
   running: { label: "运行中", tone: "ok" },
   paused: { label: "已暂停", tone: "warn" },
   cooldown: { label: "冷却中", tone: "info" },
+  waiting: { label: "排程等待中", tone: "info" },
   login_required: { label: "待扫码", tone: "warn" },
   needs_attention: { label: "待处理", tone: "danger" },
   completed: { label: "已完成", tone: "teal" },
@@ -14,15 +15,27 @@ const CARD_STATUS_META = {
 };
 
 const SEGMENTS = 24;
-const cardLastText = (c) => c.lastJobTitle || c.lastNote || "待启动任务";
-const cardRatioText = (c) => `${c.sent} / ${c.target || "-"}`;
+const cardLastText = (c) => c.loginState === "restricted" ? "平台已限制访问，请暂停并按网站提示处理" : ((c.scheduled || c.scheduleStatus === "needs_attention") && c.scheduleNote) || c.lastNote || c.lastJobTitle || "待启动任务";
+const auxiliary = c => ["login", "verify", "diagnose"].includes(c.mode) || c.mode?.startsWith("reply_");
+const scannedLabel = c => auxiliary(c) ? "上轮扫描岗位" : "已扫描岗位";
+const matchLabel = c => auxiliary(c) ? "上轮匹配 / 确认" : "匹配 / 确认";
+const progressLabel = c => c.mode === "preview" ? "预览进度" : auxiliary(c) ? "今日额度使用" : "投递进度";
+const cardRatioText = c => c.mode === "preview" ? `已预览 ${c.scanned} 个` : auxiliary(c)
+  ? `今日尝试 ${c.attemptsToday} / ${c.dailyLimit || "不限"}` : `尝试 ${c.attempts} / ${c.target || "-"}`;
+const cardTime = card => card.active ? formatElapsed(card.startedAt) : `今日确认 ${card.confirmedToday || 0}`;
 
 export function toggleActionMeta(card) {
+  if (card?.scheduled) return card.paused
+    ? { icon: "play", tip: "继续排程", tone: "", active: false }
+    : { icon: "pause", tip: "暂停排程", tone: "", active: true };
   if (card?.active && !card?.paused) {
     return { icon: "pause", tip: "暂停投递任务", tone: "", active: true };
   }
   if (card?.paused) {
     return { icon: "play", tip: "继续投递任务", tone: "", active: false };
+  }
+  if (card?.loginState === "restricted") {
+    return { icon: "monitor", tip: "平台限制访问，请暂停使用并按网站提示处理", tone: "warn", active: false };
   }
   if (card?.status === "login_required") {
     return { icon: "play", tip: "需先登录 · 点击打开扫码视口", tone: "warn", active: false };
@@ -40,7 +53,19 @@ function renderSegBar(pct, status) {
 
 function renderCardHtml(card, selected, previewOpen, checking = false) {
   const pm = PLATFORM_MAP[card.platform] || PLATFORM_MAP.boss;
-  const sm = CARD_STATUS_META[card.status] || CARD_STATUS_META.idle;
+  const sm = card.loginState === "restricted" ? { label: "平台限制访问", tone: "danger" } : CARD_STATUS_META[card.status] || CARD_STATUS_META.idle;
+  if (card.configIssue) return `
+    <article class="acct-card status-needs_attention" data-account-card="${esc(card.id)}" data-config-warning>
+      <div class="ac-head"><img class="ac-logo" src="${pm.icon}" alt="" width="24" height="24">
+        <div class="ac-ident"><strong data-mask>${esc(card.alias)}</strong><small>${esc(pm.name)}</small></div>
+        <span class="ac-pill danger">账号未加载</span>
+      </div>
+      <p class="muted">${esc(card.configIssue)} 修复文件后可重新加载，其他账号可继续使用。</p>
+      <div class="row-actions">
+        <button type="button" class="btn sm" data-config-folder="${esc(card.id)}">打开账号目录</button>
+        <button type="button" class="btn sm primary" data-retry-mount="${esc(card.id)}">重新加载</button>
+      </div>
+    </article>`;
   const ovCount = card.overrideKeys?.length || 0;
   const toggle = toggleActionMeta(card);
   const lastTxt = cardLastText(card);
@@ -51,7 +76,9 @@ function renderCardHtml(card, selected, previewOpen, checking = false) {
     ["acct-check-login", checking ? "reload" : "shield", checking ? "正在检测登录状态…" : "检测账号登录状态", checking ? "is-active" : "", checking, ""],
     ["acct-config", "sliders", "当前账号独立投递策略（覆盖全局模板）", "", false, ""],
     ["acct-logs", "terminal", "查看该账号运行日志", "", false, ""],
-    ["acct-remove", "trash", "移除该账号及隔离缓存", "danger", false, "danger"],
+    card.active || card.paused || card.scheduled
+      ? ["acct-stop", "stop", card.scheduled ? "停止排程和当前批次" : "停止当前任务", "danger", false, "danger"]
+      : ["acct-remove", "trash", "移除该账号及隔离缓存", "danger", false, "danger"],
   ];
 
   return `
@@ -70,21 +97,21 @@ function renderCardHtml(card, selected, previewOpen, checking = false) {
       <div class="ac-progress">
         <div class="ac-pct-row">
           <strong class="ac-pct num" data-slot="pct">${card.pct}%</strong>
-          <span class="ac-pct-sub">${card.mode === "preview" ? "预览" : "投递"}进度</span>
+          <span class="ac-pct-sub" data-slot="progressLabel">${progressLabel(card)}</span>
         </div>
-        <div class="seg-bar" data-slot="bar" aria-label="投递进度 ${card.pct}%">${renderSegBar(card.pct, card.status)}</div>
+        <div class="seg-bar" data-slot="bar" aria-label="${progressLabel(card)} ${card.pct}%">${renderSegBar(card.pct, card.status)}</div>
         <div class="ac-ratio-row">
           <span class="num" data-slot="ratio">${cardRatioText(card)}</span>
           <span data-slot="eta">${esc(formatEta(card))}</span>
         </div>
       </div>
       <ul class="ac-metrics">
-        <li><span class="ac-dot"></span><span>已扫描岗位</span><strong class="num" data-slot="scanned">${card.scanned}</strong></li>
-        <li><span class="ac-dot ok"></span><span>匹配并送达</span><strong class="num" data-slot="matchedSent">${card.matched} / ${card.sent}</strong></li>
+        <li><span class="ac-dot"></span><span data-slot="scannedLabel">${scannedLabel(card)}</span><strong class="num" data-slot="scanned">${card.scanned}</strong></li>
+        <li><span class="ac-dot ok"></span><span data-slot="matchLabel">${matchLabel(card)}</span><strong class="num" data-slot="matchedSent">${card.matched} / ${card.sent}</strong></li>
         <li class="ac-last"><span class="ac-dot subtle"></span><span data-slot="last" data-mask data-tip="${esc(lastTxt)}" data-tip-when="overflow">${esc(lastTxt)}</span></li>
       </ul>
       <div class="ac-foot">
-        <span class="ac-runtime num" data-tip="本次任务累计运行时长">${icon("clock", 13)} <span data-slot="runtime">${formatElapsed(card.startedAt)}</span></span>
+        <span class="ac-runtime num" data-tip="运行中显示本次用时，空闲时显示今日尝试中已核实送达的数量">${icon("clock", 13)} <span data-slot="runtime">${cardTime(card)}</span></span>
         <div class="ac-actions">
           ${actions.map(([attr, ico, tip, cls, spin, tone]) => `<button type="button" class="ac-icon-btn ${cls}" data-${attr}="${esc(card.id)}" data-tip="${esc(tip)}" ${tone ? `data-tip-tone="${tone}"` : ""} aria-label="${esc(tip)}" ${spin ? "disabled" : ""}>${icon(ico, 14, spin ? "spin" : "")}</button>`).join("")}
         </div>
@@ -94,7 +121,7 @@ function renderCardHtml(card, selected, previewOpen, checking = false) {
 
 export function patchAccountCard(cardEl, card, previewOpen) {
   if (!cardEl || !card) return;
-  const sm = CARD_STATUS_META[card.status] || CARD_STATUS_META.idle;
+  const sm = card.loginState === "restricted" ? { label: "平台限制访问", tone: "danger" } : CARD_STATUS_META[card.status] || CARD_STATUS_META.idle;
   const slot = (name) => cardEl.querySelector(`[data-slot="${name}"]`);
   const setText = (name, val) => { const el = slot(name); if (el) el.textContent = val; return el; };
 
@@ -103,15 +130,18 @@ export function patchAccountCard(cardEl, card, previewOpen) {
   if (pill) pill.className = `ac-pill ${sm.tone}`;
   setText("pct", `${card.pct}%`);
   const bar = slot("bar");
-  if (bar) { bar.innerHTML = renderSegBar(card.pct, card.status); bar.setAttribute("aria-label", `投递进度 ${card.pct}%`); }
+  if (bar) { bar.innerHTML = renderSegBar(card.pct, card.status); bar.setAttribute("aria-label", `${progressLabel(card)} ${card.pct}%`); }
+  setText("progressLabel", progressLabel(card));
   setText("ratio", cardRatioText(card));
   setText("eta", formatEta(card));
+  setText("scannedLabel", scannedLabel(card));
+  setText("matchLabel", matchLabel(card));
   setText("scanned", String(card.scanned));
   setText("matchedSent", `${card.matched} / ${card.sent}`);
   const lastTxt = cardLastText(card);
   const last = setText("last", lastTxt);
   if (last) last.dataset.tip = lastTxt;
-  setText("runtime", formatElapsed(card.startedAt));
+  setText("runtime", cardTime(card));
 
   const toggleBtn = cardEl.querySelector("[data-acct-toggle]");
   if (toggleBtn) {
@@ -128,7 +158,8 @@ export function patchAccountCard(cardEl, card, previewOpen) {
 
 export function renderAccountsPage(store) {
   const list = visibleAccounts(store);
-  const allVisibleSelected = list.length > 0 && list.every((a) => store.selectedIds.has(a.id));
+  const available = list.filter(c => !c.configIssue);
+  const allVisibleSelected = available.length > 0 && available.every((a) => store.selectedIds.has(a.id));
   const selectedCount = list.filter((a) => store.selectedIds.has(a.id)).length;
   const runningCount = countActiveAccounts(store);
   const softCap = store.registry.softConcurrentWarning || 4;
@@ -161,6 +192,7 @@ export function renderAccountsPage(store) {
               <span class="batch-count">已选 ${selectedCount}</span>
               <button type="button" class="btn sm" data-batch-action="start">${icon("play", 13)} 批量开始</button>
               <button type="button" class="btn sm" data-batch-action="pause">${icon("pause", 13)} 批量暂停</button>
+              ${list.some(c => c.paused && store.selectedIds.has(c.id)) ? `<button type="button" class="btn sm" data-batch-action="resume">${icon("play", 13)} 继续</button>` : ""}
               <button type="button" class="btn sm danger" data-batch-action="stop">${icon("stop", 12)} 停止</button>
             </div>` : ""}
           <button type="button" class="btn sm ${store.privacyMasked ? "is-on" : ""}" data-toggle-privacy data-tip="${store.privacyMasked ? "关闭隐私遮罩" : "开启隐私遮罩（隐藏账号与联系方式）"}">

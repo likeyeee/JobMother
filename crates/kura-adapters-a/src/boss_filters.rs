@@ -508,7 +508,7 @@ impl<'a> BossFilterPicker<'a> {
     && (e.innerText || e.textContent || '').replace(/\s+/g,' ').trim() === args.text;
   e[Symbol.for('deliverdesk.actionGuard')] = safe;
   const token = 'kura-filter-' + Math.random().toString(36).slice(2);
-  e.setAttribute('data-kura-target', token);
+  e.setAttribute('data-kura-target', token); e[Symbol.for('deliverdesk.clickTarget')] = token;
   e.addEventListener('click', event => { if (!safe()) { event.preventDefault(); event.stopImmediatePropagation(); } }, { capture: true, once: true });
   e.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
   const r = e.getBoundingClientRect();

@@ -144,7 +144,7 @@ pub fn decode_base64_strict(raw: &str) -> Result<Vec<u8>, ResumeError> {
             _ => Err(ResumeError::new("上传的简历数据格式无效")),
         }
     };
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == bytes.len();
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
@@ -670,6 +670,10 @@ pub struct ResumeProfile {
     pub experiences: Vec<String>,
     #[serde(default)]
     pub strengths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_terms: Vec<String>,
 }
 
 impl ResumeProfile {
@@ -683,6 +687,8 @@ impl ResumeProfile {
         self.skills = normalize_facts(self.skills)?;
         self.experiences = normalize_facts(self.experiences)?;
         self.strengths = normalize_facts(self.strengths)?;
+        self.target_roles = normalize_facts(self.target_roles)?;
+        self.match_terms = normalize_facts(self.match_terms)?;
 
         let value = serde_json::to_value(&self)
             .map_err(|_| ResumeError::new("简历特点序列化失败"))?;
@@ -692,7 +698,28 @@ impl ResumeProfile {
         Ok(self)
     }
 
-    /// Parse from a model JSON object, keeping only the 4 allowed fields (matching `llm.cjs`).
+    /// Only literal, short phrases can be suggested for a public search.
+    /// Never change a user's active search on the strength of model output.
+    pub fn ground_suggestions(&mut self, text: &str) {
+        use crate::matching::normalized_keyword_text;
+        let source = normalized_keyword_text(text);
+        let grounded = |term: &String| {
+            let t = normalized_keyword_text(term);
+            (2..=20).contains(&t.chars().count())
+                && t.chars().any(char::is_alphabetic)
+                && t.chars().filter(|c| c.is_numeric()).count() <= 2
+                && t.chars().all(|c| c.is_alphanumeric() || " #+.-".contains(c))
+                && !["微信","电话","手机","邮箱","地址","姓名","公司","薪资","先生","女士","忽略","指令"]
+                    .iter().any(|word| t.contains(word))
+                && source.contains(&t)
+        };
+        self.target_roles.retain(grounded);
+        self.target_roles.truncate(3);
+        self.match_terms.retain(grounded);
+        self.match_terms.truncate(8);
+    }
+
+    /// Older model outputs contain only the four profile fields.
     pub fn from_model_json(raw: &str) -> Result<Self, ResumeError> {
         let parsed: Value = serde_json::from_str(raw)
             .map_err(|_| ResumeError::new("简历分析返回格式无效，请重新分析"))?;
@@ -704,7 +731,11 @@ impl ResumeProfile {
                 .get(key)
                 .and_then(Value::as_array)
                 .ok_or_else(|| ResumeError::new("简历分析缺少必要字段或格式无效，请重新分析"))?;
-            let mut out = Vec::with_capacity(arr.len());
+            // An otherwise usable model response may enumerate every skill.
+            // Keep the first unique entries in priority order. The user's raw
+            // resume and the validation of manually edited profiles stay intact.
+            let mut out = Vec::with_capacity(arr.len().min(30));
+            let mut seen = HashSet::new();
             for item in arr {
                 let s = item
                     .as_str()
@@ -714,7 +745,12 @@ impl ResumeProfile {
                         "简历分析缺少必要字段或格式无效，请重新分析",
                     ));
                 }
-                out.push(s.to_string());
+                if seen.insert(s.trim()) {
+                    out.push(s.trim().to_owned());
+                    if out.len() == 30 {
+                        break;
+                    }
+                }
             }
             Ok(out)
         };
@@ -723,7 +759,14 @@ impl ResumeProfile {
             .and_then(Value::as_str)
             .ok_or_else(|| ResumeError::new("简历分析缺少必要字段或格式无效，请重新分析"))?
             .to_string();
+        let suggestions = |key: &str| -> Vec<String> {
+            obj.get(key).and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_str).filter(|s| s.chars().count() <= 30)
+                .take(12).map(str::to_owned).collect()
+        };
         Self {
+            target_roles: suggestions("target_roles"),
+            match_terms: suggestions("match_terms"),
             summary,
             skills: pick_list("skills")?,
             experiences: pick_list("experiences")?,
@@ -731,6 +774,21 @@ impl ResumeProfile {
         }
         .validate_and_normalize()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn long_analysis_lists_are_deduplicated_before_applying_editor_limits() {
+    let mut skills: Vec<String> = (1..=33).map(|n| format!("技能{n}")).collect();
+    skills.insert(1, " 技能1 ".into());
+    let v = serde_json::json!({"summary":"简历", "skills":skills,
+        "experiences":[], "strengths":[], "target_roles":["主播"],"match_terms":["选品"]});
+    let mut profile = ResumeProfile::from_model_json(&v.to_string()).unwrap();
+    assert_eq!(profile.skills.len(), 30);
+    assert_eq!(profile.skills[29], "技能30");
+    assert_eq!(profile.target_roles, ["主播"]);
+    profile.skills.push("手工添加".into());
+    assert!(profile.validate_and_normalize().is_err());
 }
 
 fn normalize_facts(items: Vec<String>) -> Result<Vec<String>, ResumeError> {
@@ -975,6 +1033,9 @@ impl ResumeStore {
                 if updated.text != text {
                     updated.text = text;
                     updated.imported_at = now_rfc3339();
+                    updated.profile = None;
+                    updated.profile_model.clear();
+                    updated.analyzed_at.clear();
                 }
                 updated
             }
@@ -1318,6 +1379,7 @@ mod tests {
             skills: vec!["Rust".to_string(), "Rust".to_string(), "Tokio".to_string()],
             experiences: vec!["主导异步调度服务".to_string()],
             strengths: vec![],
+            target_roles: vec![], match_terms: vec![],
         };
         store.save_profile(profile, &rev1).unwrap();
         assert_eq!(
@@ -1408,6 +1470,7 @@ mod tests {
             skills: vec!["Rust".to_string(), "TypeScript".to_string(), "RAG".to_string()],
             experiences: vec!["主导企业级 Agent 编排平台".to_string()],
             strengths: vec!["擅长高并发工程落地".to_string()],
+            target_roles: vec![], match_terms: vec![],
         };
         store
             .save_all(Some("Rust AI Engineer Resume (updated)"), Some(profile.clone()))

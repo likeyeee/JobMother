@@ -923,7 +923,8 @@ pub const DETAIL_STATE_SCRIPT: &str = r#"(() => {
   const text = selector => norm(document.querySelector(selector)?.innerText);
   const all = selector => [...document.querySelectorAll(selector)].map(n => norm(n.innerText)).filter(Boolean);
   const info = window.____json4fe && typeof window.____json4fe === 'object' ? window.____json4fe : {};
-  const applies = [...document.querySelectorAll('a.applyJobBtn')];
+  const applies = [...document.querySelectorAll('a.applyJobBtn')].filter(n => visible(n) &&
+    n.getBoundingClientRect().width > 1 && n.getBoundingClientRect().height > 1);
   const company = document.querySelector('.comp_baseInfo_title .baseInfo_link a, .comp_baseInfo_title a');
   const description = document.querySelector('.posDes .des') || document.querySelector('.posDes');
   let zpim = null;
@@ -939,7 +940,8 @@ pub const DETAIL_STATE_SCRIPT: &str = r#"(() => {
       count: applies.length,
       text: applies.length === 1 ? norm(applies[0].innerText) : '',
       visible: applies.length === 1 && visible(applies[0]),
-      disabled: applies.length === 1 && /(^|\s)(disabled|disable|gray|grey|applied)(\s|$)/.test(applies[0].className),
+      disabled: applies.length === 1 && (/(^|\s)(disabled|disable|gray|grey|applied)(\s|$)/.test(applies[0].className)
+        || applies[0].matches('[disabled],[aria-disabled="true"]')),
     },
     zpim: zpim && typeof zpim === 'object'
       ? Object.fromEntries(['userid', 'postid', 'cateid', 'rootcateid', 'cityid'].map(k => [k, String(zpim[k] ?? '')]))
@@ -980,7 +982,26 @@ pub const LIST_READY_SCRIPT: &str = r#"(() => document.readyState !== 'loading' 
 pub fn arm_apply_script(expected: &Value) -> String {
     let exp = serde_json::to_string(expected).expect("expected JSON");
     format!(
-        "(() => {{\n{DIALOGS_JS}\nconst e = document.querySelector('a.applyJobBtn');\nif (!e) return false;\nconst expected = {exp};\nconst company = () => norm(document.querySelector('.comp_baseInfo_title .baseInfo_link a, .comp_baseInfo_title a')?.innerText);\ne[Symbol.for('deliverdesk.actionGuard')] = () => e.isConnected && norm(e.innerText) === '申请职位' && String(window.____json4fe?.infoid ?? '') === expected.infoid && location.pathname.endsWith('/' + expected.infoid + 'x.shtml') && norm(document.querySelector('.pos_name')?.innerText) === expected.title && company() === expected.company && shownDialogs().length === 0;\ne.addEventListener('click', event => {{ if (!e[Symbol.for('deliverdesk.actionGuard')]()) {{ event.preventDefault(); event.stopImmediatePropagation(); }} }}, {{capture: true, once: true}});\nreturn true;\n}})()"
+        r#"(() => {{
+{DIALOGS_JS}
+const expected = {exp};
+const buttons = () => [...document.querySelectorAll('a.applyJobBtn')].filter(visible);
+const hits = buttons();
+if (hits.length !== 1 || !expected.token) return false;
+const e = hits[0];
+const company = () => norm(document.querySelector('.comp_baseInfo_title .baseInfo_link a, .comp_baseInfo_title a')?.innerText);
+const safe = () => e.isConnected && visible(e) && buttons().length === 1 && buttons()[0] === e
+  && !e.matches('[disabled],[aria-disabled="true"],.disabled,.disable,.gray,.grey,.applied')
+  && norm(e.innerText) === '申请职位' && String(window.____json4fe?.infoid ?? '') === expected.infoid
+  && location.pathname.endsWith('/' + expected.infoid + 'x.shtml')
+  && norm(document.querySelector('.pos_name')?.innerText) === expected.title
+  && company() === expected.company && shownDialogs().length === 0;
+if (!safe()) return false;
+e[Symbol.for('deliverdesk.actionGuard')] = safe;
+e.setAttribute('data-kura-job58-apply', expected.token);
+e.addEventListener('click', event => {{ if (!safe()) {{ event.preventDefault(); event.stopImmediatePropagation(); }} }}, {{capture: true, once: true}});
+return true;
+}})()"#
     )
 }
 
@@ -1036,11 +1057,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::job58_im::{
-    arm_editor_script, arm_session_script, bubble_proof, chat_ready_script, chat_to_script,
-    editor_text_script, filter_inbox_candidates, history_messages, im_state_script,
-    identity_script, input_ready_script, is_bot, is_webim_url, normalize as im_norm,
-    public_records, public_sessions, public_users, sent_bubble_script, PublicRecordsBatch,
-    PublicSessionItem, WEBIM_URL,
+    arm_editor_script, arm_session_script, bubble_proof, chat_ready_script, editor_text_script,
+    filter_inbox_candidates, history_messages, identity_script, input_ready_script, is_bot,
+    is_webim_url, public_records, public_sessions, public_users, sent_bubble_script,
+    PublicRecordsBatch, PublicSessionItem, WEBIM_URL,
 };
 
 pub const CAPTURE_CHANNEL: &str = "job58";
@@ -1062,6 +1082,20 @@ struct Job58Runtime {
     im_names: BTreeMap<String, String>,
     im_records: HashMap<String, PublicRecordsBatch>,
     im_seq: usize,
+    im_page: String,
+    im_loaded: bool,
+    fresh_application: Option<(String, String)>,
+    bound_session: Option<BoundChat>,
+}
+
+struct BoundChat {
+    job_id: String,
+    page_id: String,
+    peer: String,
+    name: String,
+    last_id: String,
+    preview: String,
+    greeting: bool,
 }
 
 /// 58同城 adapter implementing `PlatformAdapter`.
@@ -1083,6 +1117,276 @@ impl Job58Adapter {
     }
 
 
+    async fn open_existing_chat(
+        &self,
+        page: &dyn PageHandle,
+        job: &Job,
+        config: &Config,
+        greeting: bool,
+    ) -> Result<ConversationData, KuraError> {
+        self.state.lock().await.bound_session = None;
+        self.open_im_list(page, config).await?;
+        let num = job.job_id.trim_start_matches("job58:");
+        let (peer, name, last_id, preview) = {
+            let st = self.state.lock().await;
+            let entries: Vec<_> = st.im_sessions.iter().filter(|s| s.infoid == num).collect();
+            let [entry] = entries.as_slice() else {
+                return Err(KuraError::NeedsAttention(if entries.is_empty() {
+                    format!(
+                        "微聊列表已加载 {} 个会话，未找到带有该职位编号的会话，未发起新联系",
+                        st.im_sessions.len()
+                    )
+                } else {
+                    "该职位有多个联系人，未自动选择".into()
+                }));
+            };
+            let name = st
+                .im_names
+                .get(&entry.peer)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&entry.name);
+            // The session list often contains only the site's application
+            // notification. This is not a recruiter turn and has no message body
+            // in the pane. Never open or answer such rows as new messages.
+            let last = &entry.last;
+            let bot = is_bot(name) || is_bot(&entry.name);
+            let notice = last.kind == "tip"
+                || (last.text.contains(&job.title)
+                    && [
+                        "已投递",
+                        "投递了",
+                        "申请了",
+                        "已申请",
+                        "投递简历",
+                        "投递职位",
+                        "投递成功",
+                        "求职简历",
+                    ]
+                    .iter()
+                    .any(|w| last.text.contains(w)));
+            if entry.peer.trim().is_empty() || num.is_empty() || last.infoid != num {
+                return Err(KuraError::ConversationChanged(
+                    "微聊会话缺少可核对的职位或联系人，未继续".into(),
+                ));
+            }
+            if greeting {
+                // An opt-in greeting is allowed only for the site's application
+                // notice from this specific confirmed application, never for an incoming turn.
+                if bot
+                    || !notice
+                    || !last.text.contains(&job.title)
+                    || last.long
+                    || last.id.is_empty()
+                {
+                    return Err(KuraError::ContactNotStarted(
+                        "微聊中没有该职位可核对的投递通知，未发送招呼".into(),
+                    ));
+                }
+            } else if last.mine || bot || notice || last.kind != "text" || last.long {
+                let why = if bot {
+                    "58 同城智能客服，未自动回复"
+                } else if notice {
+                    "58 同城最新记录为投递或系统通知，未自动回复"
+                } else if last.mine {
+                    "最后一条是本人发送的记录，等待招聘方回复"
+                } else {
+                    "58 同城最新记录不是可核对的文字，未自动回复"
+                };
+                let fp = crate::job58_im::session_signature(
+                    &format!("{}|{}", job.job_id, last.id),
+                    last.time,
+                );
+                return Ok(ConversationData {
+                    fingerprint: fp.clone(),
+                    reply_key: fp,
+                    can_reply: false,
+                    reason: why.to_string(),
+                    messages: vec![],
+                    extra: serde_json::Map::new(),
+                });
+            }
+            if name.is_empty() || entry.peer.is_empty() {
+                return Err(KuraError::NeedsAttention(
+                    "58 同城未提供可核对的联系人或名称，未自动回复".into(),
+                ));
+            }
+            if last.id.is_empty() || last.text.trim().is_empty() {
+                return Err(KuraError::ConversationChanged(
+                    "微聊最近一条消息缺少可核对的编号或文字".into(),
+                ));
+            }
+            (
+                entry.peer.clone(),
+                name.clone(),
+                last.id.clone(),
+                last.text.clone(),
+            )
+        };
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let target = json!({"name":name,"infoid":num,"title":norm(&job.title),"token":token,"preview":preview});
+        let limit = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut selected = false;
+        loop {
+            self.gate(page, false).await?;
+            self.sync_im(page).await?;
+            let row = page.evaluate(&arm_session_script(&target)).await?;
+            if row["count"] == 1 && row["active"] == true {
+                let ui = page.evaluate(&identity_script(&target)).await?;
+                if ui["draft"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(KuraError::ConversationChanged(
+                        "58 同城网页已有草稿，未继续".into(),
+                    ));
+                }
+                if ui["reason"] == ""
+                    && (greeting || self.state.lock().await.im_records.contains_key(&peer))
+                {
+                    break;
+                }
+            } else if !selected && row["count"] == 1 {
+                let lock = page.evaluate(&chat_ready_script()).await?;
+                if lock["draft"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(KuraError::ConversationChanged(
+                        "58 同城网页已有草稿，保留给本人处理".into(),
+                    ));
+                }
+                // This only selects an already identified session. No session
+                // creation or messaging calls are made to open it.
+                let opened = page
+                    .evaluate_with_arg(
+                        r#"tok=>{
+                  const row=document.querySelector(`[data-kura-job58-session="${tok}"]`);
+                  if (!row || row.tagName!=='LI' || !row.classList.contains('im-session') ||
+                      !row[Symbol.for('deliverdesk.actionGuard')]?.()) return false;
+                  row.scrollIntoView({behavior:'instant',block:'nearest'});
+                  row.click(); return true;
+                }"#,
+                        json!(token),
+                    )
+                    .await?;
+                if opened != true {
+                    return Err(KuraError::ConversationChanged(
+                        "微聊会话行已经变化，未打开".into(),
+                    ));
+                }
+                selected = true;
+            }
+            if tokio::time::Instant::now() >= limit {
+                return Err(KuraError::NeedsAttention(format!(
+                    "58 同城微聊列表中已匹配职位，无法同时确认唯一会话、标题和记录（唯一={}，选中={}，记录={}）",
+                    row["count"]==1,row["active"]==true,self.state.lock().await.im_records.contains_key(&peer))));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+        }
+        let mut st = self.state.lock().await;
+        let Some(latest) = st
+            .im_sessions
+            .iter()
+            .find(|e| e.infoid == num && e.peer == peer)
+        else {
+            return Err(KuraError::ConversationChanged(
+                "微聊目标会话已被替换".into(),
+            ));
+        };
+        if latest.last.id != last_id || latest.last.text != preview || st.im_page != page.id() {
+            return Err(KuraError::ConversationChanged(
+                "微聊有新消息，请重新读取".into(),
+            ));
+        }
+        let binding = BoundChat {
+            job_id: job.job_id.clone(),
+            page_id: page.id().to_owned(),
+            peer: peer.clone(),
+            name,
+            last_id: last_id.clone(),
+            preview: preview.clone(),
+            greeting,
+        };
+        if greeting {
+            if st.im_records.get(&peer).is_some_and(|rec| {
+                rec.dropped > 0
+                    || rec.shape.truncated
+                    || rec.shape.peer_count != 1
+                    || rec.shape.job_count != 1
+                    || rec.infoid != num
+                    || rec
+                        .messages
+                        .iter()
+                        .any(|m| m.kind != "tip" && m.id != last_id)
+            }) {
+                return Err(KuraError::ContactNotStarted(
+                    "目标会话已有其他内容，未发送首次招呼".into(),
+                ));
+            }
+            st.bound_session = Some(binding);
+            return Ok(ConversationData::default());
+        }
+        let rec = st
+            .im_records
+            .get(&peer)
+            .ok_or_else(|| KuraError::ConversationChanged(NO_CONVERSATION.into()))?;
+        if rec.infoid != num
+            || rec.shape.job_count != 1
+            || rec.shape.peer_count != 1
+            || rec.peer != peer
+            || rec.shape.truncated
+            || rec.error.is_some_and(|c| c != 0)
+            || !rec.messages.last().is_some_and(|m| {
+                m.id == last_id && m.text == preview && !m.mine && m.kind == "text"
+            })
+        {
+            return Err(KuraError::ConversationChanged(
+                "微聊记录与职位编号不一致，未处理".into(),
+            ));
+        }
+        if is_bot(&rec.name) {
+            return Err(KuraError::LayoutChanged(
+                "该会话是 58同城智能客服，已跳过".into(),
+            ));
+        }
+        let turns = history_messages(rec);
+        let limit = config.llm.context_messages as usize;
+        let messages: Vec<ChatMessage> = turns
+            .iter()
+            .rev()
+            .take(limit)
+            .rev()
+            .map(|t| ChatMessage {
+                role: t.role.clone(),
+                content: t.content.clone(),
+                supported: t.supported,
+                id: t.id.clone(),
+            })
+            .collect();
+        let can_reply = rec.dropped == 0
+            && turns
+                .last()
+                .is_some_and(|t| t.role == "user" && t.supported);
+        if can_reply {
+            st.bound_session = Some(binding);
+        }
+        let fp = hex::encode(Sha256::digest(
+            format!(
+                "{}|{}|{}",
+                job.job_id,
+                peer,
+                serde_json::to_string(&messages).unwrap_or_default()
+            )
+            .as_bytes(),
+        ));
+        Ok(ConversationData {
+            fingerprint: fp.clone(),
+            reply_key: fp,
+            messages,
+            can_reply,
+            reason: if can_reply {
+                String::new()
+            } else {
+                "当前会话不支持自动回复".to_string()
+            },
+            extra: serde_json::Map::new(),
+        })
+    }
+
     async fn sync_jsonp(&self, page: &dyn PageHandle) -> Result<(), KuraError> {
         let after = { self.state.lock().await.jsonp_seq as u64 };
         let events: Vec<CaptureEvent> = page.read_capture(CAPTURE_CHANNEL, after).await?;
@@ -1093,6 +1397,15 @@ impl Job58Adapter {
                 st.jsonp_seq = seq;
             }
             let payload = ev.payload;
+            if payload.get("infoId").is_some() && payload.get("state").is_some() {
+                let row: JsonpEvent = serde_json::from_value(payload)
+                    .map_err(|_| KuraError::LayoutChanged("58同城投递回执无法解析".into()))?;
+                st.jsonp_events.push(row);
+                if st.jsonp_events.len() > 20 {
+                    st.jsonp_events.remove(0);
+                }
+                continue;
+            }
             let body_val = payload
                 .get("body")
                 .and_then(|v| v.as_str())
@@ -1138,6 +1451,48 @@ impl Job58Adapter {
             if seq > st.im_seq {
                 st.im_seq = seq;
             }
+            if ev.kind == "job58_im" {
+                for item in ev.payload["events"].as_array().into_iter().flatten() {
+                    if item["error"].as_i64().is_some_and(|v| v != 0) {
+                        return Err(KuraError::NeedsAttention(
+                            "58 同城微聊接口未成功，请检查登录状态".into(),
+                        ));
+                    }
+                    match item["kind"].as_str() {
+                        Some("sessions") => {
+                            let items: Vec<PublicSessionItem> =
+                                serde_json::from_value(item["items"].clone()).map_err(|_| {
+                                    KuraError::LayoutChanged("58 同城会话列表结构已变更".into())
+                                })?;
+                            for chat in items {
+                                st.im_sessions.retain(|old| old.peer != chat.peer);
+                                st.im_sessions.push(chat);
+                            }
+                            st.im_loaded = true;
+                        }
+                        Some("users") => {
+                            for user in item["users"].as_array().into_iter().flatten() {
+                                if let (Some(peer), Some(name)) =
+                                    (user["peer"].as_str(), user["name"].as_str())
+                                {
+                                    st.im_names.insert(peer.to_owned(), name.to_owned());
+                                }
+                            }
+                        }
+                        Some("records") => {
+                            let rec: PublicRecordsBatch = serde_json::from_value(item.clone())
+                                .map_err(|_| {
+                                    KuraError::LayoutChanged("58 同城会话记录结构已变更".into())
+                                })?;
+                            if !rec.peer.is_empty() {
+                                st.im_records.insert(rec.peer.clone(), rec);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             match ev.kind.as_str() {
                 "sessions" => {
                     let batch = public_sessions(&ev.payload);
@@ -1163,6 +1518,67 @@ impl Job58Adapter {
         Ok(())
     }
 
+    async fn open_im_list(&self, page: &dyn PageHandle, config: &Config) -> Result<(), KuraError> {
+        let needs_open =
+            self.state.lock().await.im_page != page.id() || !is_webim_url(&page.url().await?);
+        if needs_open {
+            if !page.reset_capture(IM_CAPTURE_CHANNEL).await? {
+                return Err(KuraError::NeedsAttention(
+                    "无法开始核对 58 同城微聊会话".into(),
+                ));
+            }
+            {
+                let mut st = self.state.lock().await;
+                st.im_page = page.id().to_string();
+                st.im_seq = 0;
+                st.im_loaded = false;
+                st.im_sessions.clear();
+                st.im_names.clear();
+                st.im_records.clear();
+                st.bound_session = None;
+            }
+            page.goto(WEBIM_URL).await?;
+        }
+        let until = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds.min(9) as u64);
+        let mut stable = None;
+        loop {
+            self.gate(page, false).await?;
+            self.sync_im(page).await?;
+            let (loaded, count, names) = {
+                let s = self.state.lock().await;
+                (s.im_loaded, s.im_sessions.len(), s.im_names.len())
+            };
+            if loaded && is_webim_url(&page.url().await?) {
+                let rendered = page
+                    .evaluate("document.querySelectorAll('li.im-session').length")
+                    .await?
+                    .as_u64()
+                    .unwrap_or(0);
+                if count > 0 && rendered > 0 {
+                    if !needs_open {
+                        return Ok(());
+                    }
+                    let now = tokio::time::Instant::now();
+                    match stable {
+                        Some((last, at)) if last == (count, names, rendered) => {
+                            if now.duration_since(at) >= std::time::Duration::from_millis(950) {
+                                return Ok(());
+                            }
+                        }
+                        _ => stable = Some(((count, names, rendered), now)),
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= until {
+                return Err(KuraError::NeedsAttention(
+                    "未收到 58 同城微聊的会话列表，无法判断是否存在新消息".into(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        }
+    }
+
     async fn gate(&self, page: &dyn PageHandle, allow_login: bool) -> Result<Value, KuraError> {
         if page.is_closed().await {
             return Err(KuraError::NeedsAttention(
@@ -1185,7 +1601,20 @@ impl Job58Adapter {
             ));
         }
         if host == "callback.58.com" {
-            return Err(KuraError::NeedsAttention(CHALLENGE.into()));
+            // Classify locally. The platform notice can include private network
+            // data, so only return a boolean to the host and never log the text.
+            let restricted = page
+                .evaluate(r#"String(document.body?.innerText || '').slice(0, 2000).replace(/\s+/g, '').includes('疑似使用网页抓取工具')"#)
+                .await
+                .is_ok_and(|v| v == true);
+            return Err(KuraError::NeedsAttention(
+                if restricted {
+                    "58同城已限制访问，任务已停止。请暂停使用该平台，按网站提示处理，无需反复扫码"
+                } else {
+                    CHALLENGE
+                }
+                .into(),
+            ));
         }
         if allow_login {
             return Ok(json!({}));
@@ -1267,11 +1696,13 @@ impl PlatformAdapter for Job58Adapter {
         page: &dyn PageHandle,
         timeout_secs: u32,
     ) -> Result<(), KuraError> {
+        self.gate(page, true).await?;
         if page.evaluate(LOGIN_STATE_SCRIPT).await?.as_str() == Some("authenticated") {
             return Ok(());
         }
         page.goto(JOBS_URL).await?;
         for _ in 0..16 {
+            self.gate(page, true).await?;
             if page.evaluate(LOGIN_STATE_SCRIPT).await?.as_str() == Some("authenticated") {
                 return Ok(());
             }
@@ -1328,9 +1759,10 @@ impl PlatformAdapter for Job58Adapter {
             + std::time::Duration::from_secs(config.browser.timeout_seconds as u64);
         let mut final_state = None;
         while tokio::time::Instant::now() < deadline {
-            if self.gate(page, false).await.is_ok()
-                && page.evaluate(LIST_READY_SCRIPT).await?.as_bool() == Some(true)
-            {
+            // Surface challenges directly. Retrying them until the deadline used
+            // to replace a useful verification prompt with a list timeout.
+            self.gate(page, false).await?;
+            if page.evaluate(LIST_READY_SCRIPT).await?.as_bool() == Some(true) {
                 let cur_url = page.url().await?;
                 if let Some(st) = search_state(&cur_url) {
                     if st.final_page && st.city == subdomain && st.key == keyword {
@@ -1485,11 +1917,31 @@ impl PlatformAdapter for Job58Adapter {
         &self,
         page: &dyn PageHandle,
         job: &Job,
-        _config: &Config,
+        config: &Config,
     ) -> Result<Job, KuraError> {
         page.goto(&job.url).await?;
-        self.gate(page, false).await?;
-        let state = page.evaluate(DETAIL_STATE_SCRIPT).await?;
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds as u64);
+        let state = loop {
+            self.gate(page, false).await?;
+            let state = page.evaluate(DETAIL_STATE_SCRIPT).await?;
+            if state["closed"].as_bool() == Some(true)
+                || ["infoid", "title", "company"].iter().all(|field| {
+                    state[*field].as_str().is_some_and(|s| !s.trim().is_empty())
+                })
+            {
+                break state;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(KuraError::LayoutChanged(format!(
+                    "58同城详情缺少必要字段，编号 {}，名称 {}，公司 {}",
+                    !state["infoid"].as_str().unwrap_or("").is_empty(),
+                    !state["title"].as_str().unwrap_or("").is_empty(),
+                    !state["company"].as_str().unwrap_or("").is_empty(),
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        };
         if state.get("closed").and_then(|v| v.as_bool()) == Some(true) {
             return Err(KuraError::LayoutChanged(
                 "58同城显示该职位已失效或已删除，未投递".into(),
@@ -1546,46 +1998,69 @@ impl PlatformAdapter for Job58Adapter {
         if let Some(problem) = Self::mode_problem(config) {
             return Err(KuraError::NeedsAttention(format!("{problem}，未投递")));
         }
-        self.gate(page, false).await?;
-        let state = page.evaluate(DETAIL_STATE_SCRIPT).await?;
-        if state.get("session").and_then(|v| v.as_bool()) != Some(true) {
-            self.restore_session(page).await?;
-        }
         let expected_num = job.job_id.trim_start_matches("job58:");
-        if state.get("infoid").and_then(|v| v.as_str()) != Some(expected_num) {
-            return Err(KuraError::LayoutChanged(
-                "58同城详情页与目标职位编号不一致".into(),
-            ));
+        let mut refreshed = false;
+        let mut ready_by = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            self.gate(page, false).await?;
+            let state = page.evaluate(DETAIL_STATE_SCRIPT).await?;
+            if state["closed"] == true {
+                return Err(KuraError::ContactNotStarted(
+                    "58同城职位已过期或下架，未申请".into(),
+                ));
+            }
+            if state["session"] != true {
+                if refreshed {
+                    return Err(KuraError::NeedsAttention(SESSION_LOST.into()));
+                }
+                self.restore_session(page).await?;
+                refreshed = true;
+                ready_by = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+                continue; // Never check a button snapshot from before reauthentication.
+            }
+            let complete = ["infoid", "title", "company"]
+                .iter()
+                .all(|key| state[*key].as_str().is_some_and(|s| !s.trim().is_empty()));
+            if complete {
+                if state["infoid"].as_str() != Some(expected_num)
+                    || norm(state["title"].as_str().unwrap_or("")) != norm(&job.title)
+                    || norm(state["company"].as_str().unwrap_or("")) != norm(&job.company)
+                {
+                    return Err(KuraError::NeedsAttention(
+                        "58同城申请前发现职位编号、标题或公司已变化，未提交".into(),
+                    ));
+                }
+                let apply = &state["apply"];
+                if is_applied(apply["text"].as_str().unwrap_or("")) {
+                    return Err(KuraError::ContactNotStarted(
+                        "58同城显示该职位已申请，未重复提交".into(),
+                    ));
+                }
+                if apply["count"] == 1
+                    && apply["text"] == APPLY_TEXT
+                    && apply["visible"] == true
+                    && apply["disabled"] == false
+                {
+                    return Ok(());
+                }
+            }
+            if tokio::time::Instant::now() >= ready_by {
+                if !complete {
+                    return Err(KuraError::LayoutChanged(
+                        "58同城职位身份未加载完整，未提交".into(),
+                    ));
+                }
+                if state["apply"]["count"].as_u64().unwrap_or(0) > 1 {
+                    return Err(KuraError::NeedsAttention(
+                        "58同城出现多个可见申请按钮，未点击，请检查页面".into(),
+                    ));
+                }
+                return Err(KuraError::ContactNotStarted(
+                    "58同城此岗位暂无可用的网页申请按钮，未提交".into(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        let apply_text = state
-            .get("apply")
-            .and_then(|a| a.get("text"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if is_applied(apply_text) {
-            return Ok(());
-        }
-        let count = state
-            .get("apply")
-            .and_then(|a| a.get("count"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let visible = state
-            .get("apply")
-            .and_then(|a| a.get("visible"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let disabled = state
-            .get("apply")
-            .and_then(|a| a.get("disabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if count != 1 || apply_text != APPLY_TEXT || !visible || disabled {
-            return Err(KuraError::LayoutChanged(
-                "58同城详情页没有唯一可用的“申请职位”按钮".into(),
-            ));
-        }
-        Ok(())
     }
 
     async fn greet(
@@ -1613,10 +2088,12 @@ impl PlatformAdapter for Job58Adapter {
             ));
         }
         let number = job.job_id.trim_start_matches("job58:");
+        let token = uuid::Uuid::new_v4().simple().to_string();
         let expected = json!({
             "infoid": number,
-            "title": norm(state.get("title").and_then(|v| v.as_str()).unwrap_or(&job.title)),
-            "company": norm(state.get("company").and_then(|v| v.as_str()).unwrap_or(&job.company)),
+            "title": norm(&job.title),
+            "company": norm(&job.company),
+            "token":token,
         });
         if page.evaluate(&arm_apply_script(&expected)).await?.as_bool() != Some(true) {
             return Err(KuraError::ContactNotStarted(
@@ -1633,7 +2110,7 @@ impl PlatformAdapter for Job58Adapter {
             st.jsonp_events.clear();
             st.jsonp_seq = 0;
         }
-        crate::click_selector(page, "a.applyJobBtn").await?;
+        crate::click_selector(page, &format!("[data-kura-job58-apply=\"{token}\"]")).await?;
 
         let mut noticed = false;
         let mut notice_clicked = false;
@@ -1650,17 +2127,36 @@ impl PlatformAdapter for Job58Adapter {
                 let st = self.state.lock().await;
                 delivery_outcome(&st.jsonp_events, number, success_shown, failure_shown, final_poll)
             };
+            // A missing JSONP response can arrive before the site's success dialog.
+            // Keep observing this same page, never issue another application.
             if let Some(o) = outcome {
-                break o;
+                if o.stop || o.status != "unknown" || final_poll {
+                    break o;
+                }
             }
             let gstate = self.gate(page, false).await?;
             if let Some(dialogs) = gstate.get("dialogs").and_then(|v| v.as_array()) {
-                success_shown = dialogs
+                success_shown |= dialogs
                     .iter()
                     .any(|d| d.get("success").and_then(|v| v.as_bool()) == Some(true));
-                failure_shown = dialogs
+                failure_shown |= dialogs
                     .iter()
                     .any(|d| d.get("failure").and_then(|v| v.as_bool()) == Some(true));
+                if success_shown && !failure_shown {
+                    let live = page.evaluate(DETAIL_STATE_SCRIPT).await?;
+                    let confirmed = live["infoid"].as_str() == Some(number)
+                        && live["apply"]["count"].as_u64() == Some(1)
+                        && live["apply"]["visible"].as_bool() == Some(true)
+                        && live["apply"]["text"].as_str().is_some_and(is_applied)
+                        && live["title"] == state["title"] && live["company"] == state["company"];
+                    if confirmed {
+                        break Outcome {
+                            status: "sent".into(),
+                            note: "58同城显示申请成功，已核对同一职位的已申请状态".into(),
+                            stop: false,
+                        };
+                    }
+                }
                 let kinds: HashSet<&str> = dialogs
                     .iter()
                     .filter_map(|d| d.get("kind").and_then(|k| k.as_str()))
@@ -1727,6 +2223,9 @@ impl PlatformAdapter for Job58Adapter {
         if status == SendStatus::Unknown {
             note.push_str(UNCONFIRMED);
         }
+        self.state.lock().await.fresh_application = (status == SendStatus::Sent
+            && config.message.job58_greeting)
+            .then(|| (job.job_id.clone(), page.id().to_owned()));
         // Validate optional post-delivery greeting text before sending via webim.
         if status == SendStatus::Sent && config.message.job58_greeting {
             if let Some(msg) = message {
@@ -1763,9 +2262,20 @@ impl PlatformAdapter for Job58Adapter {
         &self,
         page: &dyn PageHandle,
         job: &Job,
+        _expected: Option<&str>,
+        _config: &Config,
     ) -> Result<SendResult, KuraError> {
         page.goto(&job.url).await?;
+        self.gate(page, false).await?;
         let state = page.evaluate(DETAIL_STATE_SCRIPT).await?;
+        if state["infoid"].as_str() != Some(job.job_id.trim_start_matches("job58:"))
+            || state["apply"]["count"].as_u64() != Some(1)
+            || state["apply"]["visible"].as_bool() != Some(true)
+            || !same_title(state["title"].as_str().unwrap_or(""), &job.title)
+            || norm(state["company"].as_str().unwrap_or("")) != norm(&job.company)
+        {
+            return Err(KuraError::NeedsAttention("58同城核对页面与原职位不一致，原状态保留".into()));
+        }
         let text = state
             .get("apply")
             .and_then(|a| a.get("text"))
@@ -1791,69 +2301,7 @@ impl PlatformAdapter for Job58Adapter {
         job: &Job,
         config: &Config,
     ) -> Result<ConversationData, KuraError> {
-        self.sync_im(page).await?;
-        if !is_webim_url(&page.url().await?) {
-            page.goto(WEBIM_URL).await?;
-        }
-        let _ = page.evaluate(&im_state_script()).await?;
-        let _ = page.evaluate(&chat_ready_script()).await?;
-        let st = self.state.lock().await;
-        let peer_opt = job
-            .extra
-            .get("eUserId")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                let num = job.job_id.trim_start_matches("job58:");
-                st.im_sessions
-                    .iter()
-                    .find(|s| s.infoid == num)
-                    .map(|s| s.peer.clone())
-            });
-        let Some(peer) = peer_opt else {
-            return Err(KuraError::NeedsAttention(NO_CONVERSATION.into()));
-        };
-        let Some(rec) = st.im_records.get(&peer) else {
-            return Err(KuraError::NeedsAttention(
-                "58同城微聊历史记录尚未加载，请在求职浏览器打开对应会话后重试".into(),
-            ));
-        };
-        if is_bot(&rec.name) {
-            return Err(KuraError::LayoutChanged(
-                "该会话是 58同城智能客服，已跳过".into(),
-            ));
-        }
-        let turns = history_messages(rec);
-        let limit = config.llm.context_messages as usize;
-        let messages: Vec<ChatMessage> = turns
-            .iter()
-            .rev()
-            .take(limit)
-            .rev()
-            .map(|t| ChatMessage {
-                role: t.role.clone(),
-                content: t.content.clone(),
-                supported: t.supported,
-                id: t.id.clone(),
-            })
-            .collect();
-        let can_reply = rec.dropped == 0 && turns.last().is_some_and(|t| t.role == "user" && t.supported);
-        let fp = hex::encode(Sha256::digest(
-            format!("{}|{}|{}", job.job_id, peer, serde_json::to_string(&messages).unwrap_or_default()).as_bytes(),
-        ));
-        Ok(ConversationData {
-            fingerprint: fp.clone(),
-            reply_key: fp,
-            messages,
-            can_reply,
-            reason: if can_reply {
-                String::new()
-            } else {
-                "当前会话不支持自动回复".to_string()
-            },
-            extra: serde_json::Map::new(),
-        })
+        self.open_existing_chat(page, job, config, false).await
     }
 
     async fn send_custom(
@@ -1861,7 +2309,7 @@ impl PlatformAdapter for Job58Adapter {
         page: &dyn PageHandle,
         job: &Job,
         text: &str,
-        _config: &Config,
+        config: &Config,
     ) -> Result<SendResult, KuraError> {
         let cleaned = outgoing(text);
         let problem = text_problem(&cleaned);
@@ -1871,17 +2319,66 @@ impl PlatformAdapter for Job58Adapter {
             )));
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let name = job.recruiter.clone();
+        let fresh = self.state.lock().await.fresh_application.take();
+        if config.message.job58_greeting
+            && fresh
+                .as_ref()
+                .is_some_and(|(id, p)| id == &job.job_id && p == page.id())
+        {
+            self.open_existing_chat(page, job, config, true)
+                .await
+                .map_err(|e| {
+                    if matches!(e, KuraError::NeedsAttention(_)) {
+                        e
+                    } else {
+                        KuraError::ContactNotStarted(e.clean_message())
+                    }
+                })?;
+        }
+        self.sync_im(page).await?;
+        let binding = {
+            let mut st = self.state.lock().await;
+            st.bound_session
+                .take()
+                .filter(|b| {
+                    b.job_id == job.job_id
+                        && b.page_id == page.id()
+                        && st.im_sessions.iter().any(|s| {
+                            s.peer == b.peer
+                                && s.infoid == job.job_id.trim_start_matches("job58:")
+                                && s.last.id == b.last_id
+                                && s.last.text == b.preview
+                        })
+                })
+                .ok_or_else(|| {
+                    KuraError::ConversationChanged(
+                        "未绑定当前职位的微聊会话或已出现新消息，未发送".into(),
+                    )
+                })?
+        };
+        if !is_webim_url(&page.url().await?) {
+            return Err(KuraError::ConversationChanged(
+                "已离开微聊页面，未发送".into(),
+            ));
+        }
         let target = json!({
-            "name": name,
+            "name": binding.name,
+            "preview": binding.preview,
             "title": norm(&job.title),
             "infoid": job.job_id.trim_start_matches("job58:"),
             "token": token,
         });
-        let _ = chat_to_script(&target);
-        let _ = arm_session_script(&target);
-        let _ = identity_script(&target);
         let armed = page.evaluate(&arm_editor_script(&target)).await?;
+        if !armed["reason"].is_string() || !armed["draft"].is_string() {
+            return Err(KuraError::ConversationChanged(
+                "微聊输入框未能通过身份校验，未发送".into(),
+            ));
+        }
+        if armed["reason"] == "" && armed["draft"] != "" {
+            return Err(KuraError::ConversationChanged(
+                "微聊输入框已有草稿，未发送".into(),
+            ));
+        }
         let reason = armed.get("reason").and_then(|v| v.as_str()).unwrap_or("");
         if !reason.is_empty() {
             return Err(KuraError::ConversationChanged(format!(
@@ -1900,23 +2397,56 @@ impl PlatformAdapter for Job58Adapter {
             page.insert_text(&chunk).await?;
             typed.push(ch);
         }
-        page.press_key("Enter", &[]).await?;
-        let left = page
-            .evaluate(&editor_text_script())
-            .await?
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        let bubble = page.evaluate(&sent_bubble_script()).await?;
-        let btext = bubble.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        let bid = bubble.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let sending = bubble.get("sending").and_then(|v| v.as_bool()).unwrap_or(true);
-        if left.is_empty() {
-            if let Some(proof) = bubble_proof(btext, bid, sending, &cleaned, 0) {
-                return Ok(SendResult::new(SendStatus::Sent, proof, Some(cleaned)));
-            }
+        let final_check = page.evaluate(&input_ready_script(&token, &typed)).await?;
+        if final_check["ok"] != true {
+            return Err(KuraError::ConversationChanged(
+                "微聊会话或输入内容发生变化，未提交".into(),
+            ));
         }
-        let _ = im_norm(&left);
+        let before = page.evaluate(&sent_bubble_script()).await?;
+        if binding.greeting && !before.is_null() {
+            return Err(KuraError::ConversationChanged(
+                "已有本人发送的微聊内容，未重复问候".into(),
+            ));
+        }
+        if page.evaluate(&input_ready_script(&token, &typed)).await?["ok"] != true {
+            return Err(KuraError::ConversationChanged(
+                "微聊提交前会话发生变化，未提交".into(),
+            ));
+        }
+        let newest = before["id"]
+            .as_str()
+            .and_then(|s| s.parse::<u128>().ok())
+            .unwrap_or(0)
+            .max(binding.last_id.parse::<u128>().unwrap_or(0));
+        page.press_key("Enter", &[]).await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            let mut receipt_target = target.clone();
+            receipt_target["preview"] = Value::Null;
+            if page.evaluate(&identity_script(&receipt_target)).await?["reason"] != "" {
+                break;
+            }
+            let left = page
+                .evaluate(&editor_text_script())
+                .await?
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let bubble = page.evaluate(&sent_bubble_script()).await?;
+            let btext = bubble.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let bid = bubble.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let sending = bubble
+                .get("sending")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if left.is_empty() {
+                if let Some(proof) = bubble_proof(btext, bid, sending, &cleaned, newest) {
+                    return Ok(SendResult::new(SendStatus::Sent, proof, Some(cleaned)));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
         Ok(SendResult::new(
             SendStatus::Unknown,
             "已按回车提交 58同城回复，但未取得网站确认；请在网页核对，不会自动重发",
@@ -1930,7 +2460,7 @@ impl PlatformAdapter for Job58Adapter {
         _config: &Config,
         limit: usize,
     ) -> Result<Vec<InboxEntry>, KuraError> {
-        self.sync_im(page).await?;
+        self.open_im_list(page, _config).await?;
         let st = self.state.lock().await;
         let filtered = filter_inbox_candidates(&st.im_sessions, &st.im_names);
         Ok(filtered

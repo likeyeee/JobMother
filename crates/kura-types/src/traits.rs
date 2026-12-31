@@ -119,6 +119,8 @@ pub struct ResumeProfile {
 pub trait PageHandle: Send + Sync {
     fn id(&self) -> &str;
     fn platform(&self) -> Platform;
+    /// Called only after the platform adapter has verified this live page.
+    fn report_authenticated(&self) {}
     async fn url(&self) -> Result<String, KuraError>;
     async fn title(&self) -> Result<String, KuraError>;
     async fn is_closed(&self) -> bool;
@@ -241,6 +243,15 @@ pub trait PlatformAdapter: Send + Sync {
         keyword: &str,
     ) -> Result<Vec<Job>, KuraError>;
 
+    /// Advance only if the site can verify another result set without contacting anyone.
+    async fn next_results(
+        &self,
+        _page: &dyn PageHandle,
+        _config: &Config,
+    ) -> Result<bool, KuraError> {
+        Ok(false)
+    }
+
     async fn inspect_job(
         &self,
         page: &dyn PageHandle,
@@ -263,6 +274,13 @@ pub trait PlatformAdapter: Send + Sync {
         config: &Config,
     ) -> Result<SendResult, KuraError>;
 
+    /// Optional operation after the primary result is durably recorded.
+    async fn post_delivery(
+        &self, _page: &dyn PageHandle, _job: &Job, _config: &Config,
+    ) -> Result<SendResult, KuraError> {
+        Err(KuraError::ContactNotStarted("平台未配置投递后操作".into()))
+    }
+
     async fn verify_approved_job(
         &self,
         page: &dyn PageHandle,
@@ -274,6 +292,8 @@ pub trait PlatformAdapter: Send + Sync {
         &self,
         page: &dyn PageHandle,
         job: &Job,
+        expected: Option<&str>,
+        config: &Config,
     ) -> Result<SendResult, KuraError>;
 
     async fn read_conversation(

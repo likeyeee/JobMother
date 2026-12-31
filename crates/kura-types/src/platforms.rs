@@ -87,11 +87,11 @@ impl Platform {
     }
 
     pub const fn supports_reply(self) -> bool {
-        !matches!(self, Platform::Zhaopin)
+        true
     }
 
     pub const fn supports_auto_reply(self) -> bool {
-        !matches!(self, Platform::Zhaopin)
+        true
     }
 
     pub const fn supports_schedule(self) -> bool {

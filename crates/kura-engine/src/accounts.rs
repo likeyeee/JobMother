@@ -3,10 +3,10 @@
 //! migration, concurrent batch orchestration, and cross-account aggregated queries.
 
 use crate::power::RefCountedPowerBlocker;
-use crate::service::{handle_llm_action, AdapterFactory, KuraService};
+use crate::service::{handle_llm_action, AdapterFactory, AnalysisSlot, KuraService};
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
-use kura_ai::llm::{from_types_profile, KeyStore, OpenAiCompatClient};
+use kura_ai::llm::{KeyStore, OpenAiCompatClient};
 use kura_ai::resume::{ResumeProfile as AiResumeProfile, ResumeStore};
 use kura_storage::lock::is_active;
 use kura_storage::{ensure_private_dir, set_private_file_permissions};
@@ -362,7 +362,9 @@ pub struct AccountManager {
     preset_path: PathBuf,
     registry: Arc<RwLock<AccountRegistry>>,
     preset: Arc<RwLock<Config>>,
+    global_analysis: AnalysisSlot,
     accounts: Arc<RwLock<HashMap<String, AccountEntry>>>,
+    mount_errors: Arc<RwLock<HashMap<String, String>>>,
     events: broadcast::Sender<AccountEvent>,
     keys: KeyStore,
     llm: ThrottledLlmProvider,
@@ -370,6 +372,12 @@ pub struct AccountManager {
     browser_factory: Option<AccountBrowserFactory>,
     adapters: Option<AccountAdapterFactory>,
     runtime_handle: Arc<Mutex<Option<tokio::runtime::Handle>>>,
+    start_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct PreparedPreset {
+    cfg: Config,
+    prepared: Vec<(String, Arc<KuraService>, Config)>,
 }
 
 fn now_rfc3339() -> String {
@@ -406,12 +414,16 @@ fn write_overrides(path: &Path, overrides: &Value) -> Result<(), KuraError> {
     write_text_atomic(path, &text)
 }
 
-fn load_overrides(path: &Path) -> Value {
-    fs::read_to_string(path)
+fn load_overrides(path: &Path) -> Result<Value, KuraError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(_) => return Err(KuraError::Config("无法读取账号的 overrides.json".into())),
+    };
+    serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+        .ok_or_else(|| KuraError::Config("账号的 overrides.json 格式不正确".into()))
 }
 
 fn materialize_config(
@@ -420,9 +432,35 @@ fn materialize_config(
     platform: Platform,
     account_dir: &Path,
 ) -> Result<Config, KuraError> {
-    let base = serde_json::to_value(preset)
+    let mut base = serde_json::to_value(preset)
         .map_err(|e| KuraError::Config(format!("全局策略序列化失败: {e}")))?;
+    // Salary labels, districts and other site filters are not portable. The
+    // global platform panel applies only to accounts on the displayed site.
+    if platform != preset.platform {
+        base["search"]["filters"] = json!({});
+    }
+    if overrides
+        .pointer("/search/city")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c != preset.search.city)
+    {
+        if let Some(filters) = base
+            .pointer_mut("/search/filters")
+            .and_then(Value::as_object_mut)
+        {
+            filters.remove("工作区域");
+        }
+    }
+    if platform != Platform::Boss {
+        base["match"]["business"] = json!({});
+    }
     let mut merged = deep_merge_json(&base, overrides);
+    if let Some(filters) = merged
+        .pointer_mut("/search/filters")
+        .and_then(Value::as_object_mut)
+    {
+        filters.retain(|_, v| !v.as_str().is_some_and(|s| s.trim().is_empty()));
+    }
     if let Some(obj) = merged.as_object_mut() {
         obj.insert("platform".into(), json!(platform.as_str()));
         obj.insert(
@@ -432,6 +470,23 @@ fn materialize_config(
     }
     let mut cfg = parse_config_value(merged, true)?;
     cfg.platform = platform;
+    // Global presets can cover multiple sites. A materialized account may only
+    // retain its own windows, including when upgrading a legacy override.
+    cfg.schedule
+        .batches
+        .retain(|b| b.platform == platform && platform.supports_schedule());
+    // These two resume-only paths cannot use the default custom greeting.
+    if platform == Platform::Job51 || (platform == Platform::Job58 && !cfg.message.job58_greeting) {
+        cfg.message.mode = kura_types::MessageMode::Platform;
+    }
+    if platform == Platform::Job58
+        && cfg.message.job58_greeting
+        && cfg.message.mode == kura_types::MessageMode::Platform
+    {
+        return Err(KuraError::Config(
+            "58 同城已启用微聊，请选择自定义模板或 AI 招呼".into(),
+        ));
+    }
     cfg.state_dir = account_dir.to_string_lossy().to_string();
     cfg.browser.cdp_url = None;
     cfg.browser.headless = false;
@@ -559,7 +614,9 @@ impl AccountManager {
         let preset_path = root_dir.join(GLOBAL_PRESET_FILE);
 
         let preset = if preset_path.exists() {
-            load_config(&preset_path, true)?
+            load_config(&preset_path, true).map_err(|_| {
+                KuraError::Config("全局配置 global-preset.yaml 无法读取或未通过校验".into())
+            })?
         } else {
             let cfg = Config::default();
             write_preset(&preset_path, &cfg)?;
@@ -568,8 +625,8 @@ impl AccountManager {
 
         let registry: AccountRegistry = if registry_path.exists() {
             let raw = fs::read_to_string(&registry_path)?;
-            serde_json::from_str(&raw)
-                .map_err(|e| KuraError::Config(format!("账号注册表解析失败: {e}")))?
+            serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+                .map_err(|_| KuraError::Config("账号注册表 accounts.json 解析失败".into()))?
         } else {
             let reg = AccountRegistry::default();
             write_registry(&registry_path, &reg)?;
@@ -591,7 +648,9 @@ impl AccountManager {
             preset_path,
             registry: Arc::new(RwLock::new(registry.clone())),
             preset: Arc::new(RwLock::new(preset.clone())),
+            global_analysis: AnalysisSlot::default(),
             accounts: Arc::new(RwLock::new(HashMap::new())),
+            mount_errors: Default::default(),
             events,
             keys,
             llm,
@@ -599,11 +658,18 @@ impl AccountManager {
             browser_factory,
             adapters,
             runtime_handle: Arc::new(Mutex::new(tokio::runtime::Handle::try_current().ok())),
+            start_gate: Default::default(),
         };
 
         for meta in &registry.accounts {
             if validate_account_id(&meta.id).is_ok() {
-                manager.mount_account_entry(meta.clone(), &preset)?;
+                if let Err(err) = manager.mount_account_entry(meta.clone(), &preset) {
+                    manager
+                        .mount_errors
+                        .write()
+                        .unwrap()
+                        .insert(meta.id.clone(), Self::mount_error_message(&err).into());
+                }
             }
         }
         Ok(manager)
@@ -684,6 +750,9 @@ impl AccountManager {
     }
 
     pub fn account_service(&self, account_id: &str) -> Result<Arc<KuraService>, KuraError> {
+        if let Some(reason) = self.mount_errors.read().unwrap().get(account_id) {
+            return Err(KuraError::Config(reason.clone()));
+        }
         self.accounts
             .read()
             .unwrap()
@@ -692,14 +761,50 @@ impl AccountManager {
             .ok_or_else(|| KuraError::Config(format!("账号不存在：{account_id}")))
     }
 
+    fn mount_error_message(err: &KuraError) -> &'static str {
+        match err {
+            KuraError::Config(_) => {
+                "请检查账号目录中的 overrides.json 和 config.yaml。未套用全局配置。"
+            }
+            _ => "无法读取账号数据，请检查目录权限、剩余空间和历史数据库。",
+        }
+    }
+
+    pub async fn retry_mount(&self, id: &str) -> Result<(), KuraError> {
+        let _gate = self.start_gate.lock().await;
+        if !self.mount_errors.read().unwrap().contains_key(id) {
+            return Err(KuraError::Config("当前账号无需重新加载".into()));
+        }
+        let meta = self
+            .registry()
+            .accounts
+            .into_iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| KuraError::Config("账号已移除".into()))?;
+        self.mount_account_entry(meta, &self.global_preset())
+            .map_err(|err| KuraError::Config(Self::mount_error_message(&err).into()))?;
+        self.mount_errors.write().unwrap().remove(id);
+        Ok(())
+    }
+
     fn mount_account_entry(&self, meta: AccountMeta, preset: &Config) -> Result<(), KuraError> {
         let dir = self.account_dir(&meta.id);
         ensure_private_dir(&dir).map_err(|e| KuraError::Storage(e.to_string()))?;
         let overrides_path = dir.join(ACCOUNT_OVERRIDES_FILE);
-        let overrides = load_overrides(&overrides_path);
+        let overrides = load_overrides(&overrides_path)?;
         let cfg_path = dir.join(ACCOUNT_CONFIG_FILE);
         let effective = materialize_config(preset, &overrides, meta.platform, &dir)?;
-        if !cfg_path.exists() {
+        // This file is a derived cache. Neither source is rewritten during recovery.
+        if cfg_path.exists() && load_config(&cfg_path, true).is_err() {
+            if !cfg_path.is_file() || kura_storage::lock::is_active(&dir) {
+                return Err(KuraError::Config(
+                    "账号 config.yaml 不可用或仍在使用".into(),
+                ));
+            }
+            let backup = dir.join(format!("config.invalid-{}.yaml", Uuid::new_v4().simple()));
+            fs::copy(&cfg_path, &backup)?;
+            write_preset(&cfg_path, &effective)?;
+        } else if !cfg_path.exists() {
             write_preset(&cfg_path, &effective)?;
         }
 
@@ -724,7 +829,7 @@ impl AccountManager {
             self.power.clone(),
             Some(self.root_dir.clone()),
         )?);
-        let _ = service.write_config_only(effective);
+        service.apply_materialized_config(effective, false)?;
 
         let maybe_handle = tokio::runtime::Handle::try_current()
             .ok()
@@ -754,63 +859,72 @@ impl AccountManager {
         let cfg = entry.service.config();
         let run = entry.service.store().latest_run().ok().flatten();
         let active = entry.service.is_busy();
-        let scheduled = entry.service.is_scheduled();
+        let (scheduled, schedule_paused, schedule_status, schedule_note, next_at) =
+            entry.service.schedule_card_state();
         let auto_state = entry.service.auto_reply_status();
-        let schedule_status = entry.service.schedule_status();
-        let recent_job = entry
-            .service
-            .store()
-            .jobs(1)
-            .ok()
-            .and_then(|mut v| v.pop());
-        let (status, scanned, matched, sent, skipped, errors, attempts, target, note, started_at, mode) =
-            match &run {
-                Some(r) => {
-                    let s = if active {
-                        r.status.as_str()
-                    } else if scheduled && schedule_status == "resting" {
-                        "resting"
-                    } else if r.status == "running" {
-                        "idle"
+        let recent_job = entry.service.store().jobs(1).ok().and_then(|mut v| v.pop());
+        let (
+            status,
+            scanned,
+            matched,
+            sent,
+            skipped,
+            errors,
+            attempts,
+            target,
+            note,
+            started_at,
+            mode,
+        ) = match &run {
+            Some(r) => {
+                let s = if active {
+                    r.status.as_str()
+                } else if scheduled && schedule_status == "resting" {
+                    "resting"
+                } else if matches!(
+                    r.status.as_str(),
+                    "running" | "starting" | "paused" | "stopping"
+                ) {
+                    "idle"
+                } else {
+                    r.status.as_str()
+                };
+                (
+                    s.to_string(),
+                    r.scanned.max(0) as u64,
+                    r.matched.max(0) as u64,
+                    r.sent.max(0) as u64,
+                    r.skipped.max(0) as u64,
+                    r.errors.max(0) as u64,
+                    r.attempts.max(0) as u64,
+                    if r.target > 0 {
+                        r.target as u64
                     } else {
-                        r.status.as_str()
-                    };
-                    (
-                        s.to_string(),
-                        r.scanned.max(0) as u64,
-                        r.matched.max(0) as u64,
-                        r.sent.max(0) as u64,
-                        r.skipped.max(0) as u64,
-                        r.errors.max(0) as u64,
-                        r.attempts.max(0) as u64,
-                        if r.target > 0 {
-                            r.target as u64
-                        } else {
-                            cfg.run.max_sends as u64
-                        },
-                        r.note.clone(),
-                        Some(r.started_at.clone()),
-                        r.mode.clone(),
-                    )
-                }
-                None => (
-                    if scheduled && schedule_status == "resting" {
-                        "resting".to_string()
-                    } else {
-                        "idle".to_string()
+                        cfg.run.max_sends as u64
                     },
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    cfg.run.max_sends as u64,
-                    String::new(),
-                    None,
-                    String::new(),
-                ),
-            };
+                    r.note.clone(),
+                    Some(r.started_at.clone()),
+                    r.mode.clone(),
+                )
+            }
+            None => (
+                if scheduled && schedule_status == "resting" {
+                    "resting".to_string()
+                } else {
+                    "idle".to_string()
+                },
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                cfg.run.max_sends as u64,
+                String::new(),
+                None,
+                String::new(),
+            ),
+        };
         let override_keys = collect_override_keys(&entry.overrides);
         let pct = if target > 0 {
             ((sent.min(target) as f64 / target as f64) * 100.0).round() as u64
@@ -826,8 +940,13 @@ impl AccountManager {
             "createdAt": entry.meta.created_at,
             "active": active,
             "scheduled": scheduled,
+            "schedulePaused": schedule_paused,
+            "scheduleStatus": schedule_status,
+            "scheduleNote": schedule_note,
+            "scheduleNextAt": next_at,
             "autoReplyEnabled": entry.service.is_monitor_enabled(),
             "autoReplyStatus": auto_state.status,
+            "metrics": entry.service.store().job_metrics(cfg.platform.as_str()).ok(),
             "status": status,
             "mode": mode,
             "runNote": note,
@@ -843,6 +962,7 @@ impl AccountManager {
                 "target": target,
             },
             "attemptsToday": entry.service.store().attempts_today().unwrap_or(0),
+            "confirmedToday": entry.service.store().confirmed_today().unwrap_or(0),
             "recentJob": recent_job.map(|j| json!({
                 "job_id": j.job_id,
                 "title": j.title,
@@ -854,6 +974,15 @@ impl AccountManager {
             "city": cfg.search.city,
             "keywords": cfg.search.keywords,
             "maxSends": cfg.run.max_sends,
+            "dailyLimit": cfg.run.daily_limit,
+            "resumeMatch": !cfg.match_config.resume_any.is_empty(),
+            "jobDelay": cfg.run.job_delay,
+            "runId": run.as_ref().map(|r| &r.run_id),
+            "deliveryMode": cfg.message.mode,
+            "aiQuestionOnly": cfg.message.ai_question_only,
+            "postGreeting": (cfg.platform == Platform::Job51 && cfg.message.job51_greeting)
+                || (cfg.platform == Platform::Job58 && cfg.message.job58_greeting),
+            "attachResume": cfg.platform == Platform::Yupao && cfg.message.yupao_send_resume,
         })
     }
 
@@ -872,6 +1001,12 @@ impl AccountManager {
                     scheduled_count += 1;
                 }
                 cards.push(Self::build_card_snapshot(entry));
+            } else if let Some(issue) = self.mount_errors.read().unwrap().get(&meta.id) {
+                cards.push(json!({
+                    "id":meta.id, "platform":meta.platform, "alias":meta.alias,
+                    "loginState":"unknown", "status":"needs_attention",
+                    "active":false, "configIssue":issue
+                }));
             }
         }
         json!({
@@ -1072,19 +1207,39 @@ impl AccountManager {
             let entry = map
                 .get(&id)
                 .ok_or_else(|| KuraError::Config(format!("账号不存在：{id}")))?;
-            (entry.service.clone(), entry.meta.clone(), entry.overrides.clone())
+            (
+                entry.service.clone(),
+                entry.meta.clone(),
+                entry.overrides.clone(),
+            )
         };
         if service.is_scheduled() {
-            return Err(KuraError::Config("请先停止该账号的定时挂机，再修改配置".into()));
+            return Err(KuraError::Config(
+                "请先停止该账号的定时挂机，再修改配置".into(),
+            ));
         }
         if service.is_busy() {
-            return Err(KuraError::Config("请先停止该账号的当前任务，再修改配置".into()));
+            return Err(KuraError::Config(
+                "请先停止该账号的当前任务，再修改配置".into(),
+            ));
         }
 
         let preset = self.global_preset();
         if let Some(patch) = params.get("overrides") {
             if !patch.is_object() {
                 return Err(KuraError::Config("overrides 必须是 JSON 对象".into()));
+            }
+            if patch
+                .pointer("/schedule/batches")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| {
+                    rows.iter().any(|b| {
+                        b["platform"] != meta.platform.as_str()
+                            || !meta.platform.supports_schedule()
+                    })
+                })
+            {
+                return Err(KuraError::Config("排程只支持当前账号所属的平台".into()));
             }
             overrides = deep_merge_json(&overrides, patch);
         } else if let Some(full) = params.get("fullConfig").or_else(|| params.get("config")) {
@@ -1107,6 +1262,9 @@ impl AccountManager {
         let dir = self.account_dir(&id);
         let prev_transport = service.config().auto_reply.liepin_transport;
         let effective = materialize_config(&preset, &overrides, meta.platform, &dir)?;
+        if params.get("validateOnly").and_then(Value::as_bool) == Some(true) {
+            return Ok(json!({"valid":true}));
+        }
         let saved = service.apply_materialized_config(effective, true)?;
         if saved.platform == Platform::Liepin && saved.auto_reply.liepin_transport != prev_transport
         {
@@ -1124,15 +1282,85 @@ impl AccountManager {
         }))
     }
 
+    // A running batch and its enabled schedule consume one slot together.
+    fn occupied_slots(&self) -> usize {
+        self.accounts
+            .read()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.service.is_busy() || entry.service.is_scheduled())
+            .count()
+    }
+
+    pub async fn account_schedule_action(&self, params: Value) -> Result<Value, KuraError> {
+        let id = get_account_id(&params)?;
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("");
+        if action == "save" {
+            let batches = params
+                .get("batches")
+                .ok_or_else(|| KuraError::Config("请提供时间段".into()))?;
+            return self
+                .account_save_config(json!({
+                    "accountId":id, "overrides":{"schedule":{"batches":batches}}
+                }))
+                .await;
+        }
+        let _gate = self.start_gate.lock().await;
+        let service = self.account_service(&id)?;
+        if matches!(action, "check" | "enable" | "resume") {
+            if !self
+                .accounts
+                .read()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|e| e.meta.login_state == LoginState::Authenticated)
+            {
+                return Err(KuraError::NeedsAttention(
+                    "请先在此账号检测登录状态，确认已登录后开启排程".into(),
+                ));
+            }
+            if action != "resume" && !service.is_scheduled() {
+                if service.is_busy() || service.is_monitor_enabled() {
+                    return Err(KuraError::Config("请先停止该账号的任务和自动回复".into()));
+                }
+                let cap = self.registry.read().unwrap().max_concurrent_runs;
+                if self.occupied_slots() >= cap {
+                    return Err(KuraError::Config(format!(
+                        "已达到并发上限（含已开启的排程，共 {cap} 个账号）"
+                    )));
+                }
+            }
+        }
+        service.schedule_action(params).await
+    }
+
     pub async fn account_start(&self, params: Value) -> Result<Value, KuraError> {
+        // Reserve capacity and register the task together, even for mixed single/batch starts.
+        let _gate = self.start_gate.lock().await;
         let id = get_account_id(&params)?;
         let svc = self.account_service(&id)?;
         let mode = params.get("mode").and_then(Value::as_str).unwrap_or("");
+        let login_state = self
+            .accounts
+            .read()
+            .unwrap()
+            .get(&id)
+            .map(|entry| entry.meta.login_state);
+        if login_state == Some(LoginState::Restricted) {
+            return Err(KuraError::NeedsAttention(
+                "平台限制访问，已停止。请按网站提示处理，恢复后再检测状态".into(),
+            ));
+        }
+        if matches!(mode, "preview" | "send") && login_state == Some(LoginState::Verification) {
+            return Err(KuraError::NeedsAttention(
+                "该平台要求验证，请先在账号视口中处理".into(),
+            ));
+        }
         if matches!(mode, "preview" | "send") && !svc.is_busy() {
             let cap = self.registry.read().unwrap().max_concurrent_runs;
-            if self.running_count() >= cap {
+            if self.occupied_slots() >= cap {
                 return Err(KuraError::Config(format!(
-                    "已达到同时运行上限（{cap} 个账号），请先暂停或等待其他账号结束"
+                    "已达到同时运行上限（{cap} 个账号），请先停止或等待其他账号结束"
                 )));
             }
         }
@@ -1170,14 +1398,32 @@ impl AccountManager {
             .unwrap_or("preview")
             .to_string();
         let cap = self.registry.read().unwrap().max_concurrent_runs;
-        let mut remaining_slots = cap.saturating_sub(self.running_count());
+        let mut remaining_slots = cap.saturating_sub(self.occupied_slots());
 
+        if action == "start"
+            && [
+                "approvedJobs",
+                "allowedJobIds",
+                "approved_jobs",
+                "allowed_job_ids",
+            ]
+            .iter()
+            .any(|key| params.get(*key).is_some())
+        {
+            return Err(KuraError::Config(
+                "限定职位只能按账号启动，未开始批量投递".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
         let mut set = JoinSet::new();
         let mut immediate: Vec<BatchAccountResult> = Vec::new();
         for item in raw_ids {
             let Some(id) = item.as_str().map(str::to_string) else {
                 continue;
             };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
             if action == "start" {
                 let already_busy = self
                     .account_service(&id)
@@ -1212,7 +1458,10 @@ impl AccountManager {
                     }
                 };
                 match act.as_str() {
-                    "start" => match svc.start_task(json!({ "mode": m })).await {
+                    "start" => match mgr
+                        .account_start(json!({ "mode": m, "accountId": id }))
+                        .await
+                    {
                         Ok(val) => BatchAccountResult {
                             account_id: id,
                             ok: true,
@@ -1263,14 +1512,10 @@ impl AccountManager {
         json!({ "config": cfg, "resume": resume })
     }
 
-    /// Save the global strategy template and hot-reload all idle accounts.
-    /// Running accounts keep their in-memory config untouched until next start.
-    pub fn global_preset_save(&self, preset_value: Value) -> Result<Value, KuraError> {
+    fn prepare_preset(&self, preset_value: Value) -> Result<PreparedPreset, KuraError> {
         let mut cfg = parse_config_value(preset_value, true)?;
         cfg.browser.cdp_url = None;
         cfg.browser.headless = false;
-        write_preset(&self.preset_path, &cfg)?;
-        *self.preset.write().unwrap() = cfg.clone();
 
         let targets: Vec<(String, Platform, Value, Arc<KuraService>)> = self
             .accounts
@@ -1280,15 +1525,39 @@ impl AccountManager {
             .map(|e| (e.meta.id.clone(), e.meta.platform, e.overrides.clone(), e.service.clone()))
             .collect();
 
+        // Validate every merged configuration before changing the global file.
+        let mut prepared = Vec::with_capacity(targets.len());
         for (id, platform, overrides, svc) in targets {
-            let dir = self.account_dir(&id);
-            if let Ok(effective) = materialize_config(&cfg, &overrides, platform, &dir) {
-                if svc.is_busy() || svc.is_scheduled() {
-                    let _ = svc.write_config_only(effective);
-                } else {
-                    let _ = svc.apply_materialized_config(effective, true);
-                }
-            }
+            let effective = materialize_config(&cfg, &overrides, platform, &self.account_dir(&id))
+                .map_err(|err| KuraError::Config(format!("账号 {id} 的独立配置与模板冲突：{err}")))?;
+            prepared.push((id, svc, effective));
+        }
+        Ok(PreparedPreset { cfg, prepared })
+    }
+
+    /// Validate both the template and account overrides before saving a
+    /// concurrently edited resume. This method performs no filesystem writes.
+    pub fn validate_global_preset(&self, value: Value) -> Result<(), KuraError> {
+        self.prepare_preset(value).map(|_| ())
+    }
+
+    /// Running accounts keep their in-memory config until their next task.
+    pub fn global_preset_save(&self, preset_value: Value) -> Result<Value, KuraError> {
+        let PreparedPreset { cfg, prepared } = self.prepare_preset(preset_value)?;
+        write_preset(&self.preset_path, &cfg)?;
+        *self.preset.write().unwrap() = cfg.clone();
+        for (id, svc, effective) in prepared {
+            let prev = svc.config().auto_reply.liepin_transport;
+            let result = if svc.is_busy() || svc.is_scheduled() {
+                svc.write_config_only(effective)
+            } else {
+                svc.apply_materialized_config(effective, true).inspect(|saved| {
+                    if saved.platform == Platform::Liepin && saved.auto_reply.liepin_transport != prev {
+                        svc.reset_reply_transport();
+                    }
+                })
+            };
+            result.map_err(|err| KuraError::Storage(format!("模板已保存，账号 {id} 同步失败：{err}")))?;
         }
         serde_json::to_value(cfg).map_err(|e| KuraError::Storage(e.to_string()))
     }
@@ -1330,7 +1599,18 @@ impl AccountManager {
     }
 
     pub async fn global_resume_action(&self, params: Value) -> Result<Value, KuraError> {
-        let action = params.get("action").and_then(Value::as_str).unwrap_or("status");
+        let action = params
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        if action == "cancelAnalysis" {
+            return Ok(json!({"cancelled":self.global_analysis.cancel()}));
+        }
+        if action != "status" && self.global_analysis.running() {
+            return Err(KuraError::Config(
+                "请等待简历分析完成，或先取消这次分析".into(),
+            ));
+        }
         let mut store = ResumeStore::load(&self.root_dir);
         match action {
             "status" => serde_json::to_value(store.snapshot())
@@ -1371,6 +1651,9 @@ impl AccountManager {
                     ),
                     _ => None,
                 };
+                if let Some(rev) = params.get("revision").and_then(Value::as_str) {
+                    store.check_revision(rev).map_err(|e| KuraError::Config(e.to_string()))?;
+                }
                 let snap = store
                     .save_all(text, profile)
                     .map_err(|e| KuraError::Config(e.to_string()))?;
@@ -1418,9 +1701,10 @@ impl AccountManager {
                     }
                 }
                 let llm_cfg = self.global_preset().llm;
-                let req_id = Uuid::new_v4().simple().to_string();
-                let parsed = self.llm.analyze_resume(&llm_cfg, &text, &req_id).await?;
-                let ai_profile = from_types_profile(&parsed)?;
+                let lease = self.global_analysis.begin()?;
+                let ai_profile = lease.analyze(&self.llm, &llm_cfg, &text).await?;
+                // The request may outlive a replacement or removal in the UI.
+                let mut store = ResumeStore::load(&self.root_dir);
                 let snap = store
                     .apply_analysis(ai_profile, &llm_cfg.model, &revision)
                     .map_err(|e| KuraError::Config(e.to_string()))?;
@@ -1444,90 +1728,92 @@ impl AccountManager {
         .await
     }
 
-    pub fn all_deliveries(&self, params: Value) -> Result<Value, KuraError> {
-        let acct_filter = params
-            .get("accountId")
-            .or_else(|| params.get("account_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let plat_filter = params
-            .get("platform")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let status_filter = params
-            .get("status")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let query_lower = params
-            .get("query")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty());
-        let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let limit = params
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(200)
-            .clamp(1, 2000) as usize;
-
-        let targets: Vec<(AccountMeta, Arc<KuraService>)> = self
-            .accounts
-            .read()
-            .unwrap()
-            .values()
-            .filter(|e| acct_filter.is_none_or(|a| e.meta.id == a))
-            .filter(|e| plat_filter.is_none_or(|p| e.meta.platform.as_str() == p))
+    /// Shared by history and CSV. Filter before pagination, including account
+    /// aliases and the message body, so both views refer to the same records.
+    fn delivery_rows(&self, params: &Value) -> Result<Vec<Map<String, Value>>, KuraError> {
+        let account = params.get("accountId").or_else(|| params.get("account_id"))
+            .and_then(Value::as_str).filter(|v| !v.is_empty());
+        let platform = params["platform"].as_str().filter(|v| !v.is_empty());
+        let query = params["query"].as_str().map(|v| v.trim().to_lowercase())
+            .filter(|v| !v.is_empty());
+        let targets: Vec<_> = self.accounts.read().unwrap().values()
+            .filter(|e| account.is_none_or(|a| e.meta.id == a))
+            .filter(|e| platform.is_none_or(|p| e.meta.platform.as_str() == p))
             .map(|e| (e.meta.clone(), e.service.clone()))
             .collect();
-
-        let mut rows: Vec<(String, Value)> = targets
-            .par_iter()
-            .flat_map(|(meta, svc)| {
-                svc.store()
-                    .history(status_filter, 2000)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|r| {
-                        query_lower.as_ref().is_none_or(|q| {
-                            r.title.to_lowercase().contains(q)
-                                || r.company.to_lowercase().contains(q)
-                                || r.note.to_lowercase().contains(q)
-                                || r.job_id.to_lowercase().contains(q)
-                                || meta.alias.to_lowercase().contains(q)
-                        })
-                    })
+        let per_account: Result<Vec<_>, KuraError> = targets.par_iter()
+            .map(|(meta, svc)| {
+                svc.store().history(None, i64::MAX as usize)?.into_iter()
+                    .filter(|r| query.as_ref().is_none_or(|q| {
+                        [&r.title, &r.company, &r.note, &r.job_id, &r.message, &meta.alias]
+                            .iter().any(|v| v.to_lowercase().contains(q))
+                    }))
                     .map(|r| {
-                        let ts = r.updated_at.clone();
-                        let mut v = serde_json::to_value(r).unwrap_or(json!({}));
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.insert("account_id".into(), json!(meta.id));
-                            obj.insert("account_alias".into(), json!(meta.alias));
-                            obj.insert("account_platform".into(), json!(meta.platform.as_str()));
-                        }
-                        (ts, v)
+                        let Value::Object(mut row) = serde_json::to_value(r)
+                            .map_err(|e| KuraError::Storage(e.to_string()))? else {
+                            return Err(KuraError::Storage("投递记录格式无效".into()));
+                        };
+                        row.insert("account_id".into(), json!(meta.id));
+                        row.insert("account_alias".into(), json!(meta.alias));
+                        row.insert("account_platform".into(), json!(meta.platform));
+                        Ok(row)
                     })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+                    .collect::<Result<Vec<_>, KuraError>>()
+            }).collect();
+        let mut rows: Vec<_> = per_account?.into_iter().flatten().collect();
+        rows.sort_by(|a,b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str())
+            .then_with(|| a["account_id"].as_str().cmp(&b["account_id"].as_str()))
+            .then_with(|| a["job_id"].as_str().cmp(&b["job_id"].as_str())));
+        Ok(rows)
+    }
 
-        rows.sort_by(|a, b| b.0.cmp(&a.0));
+    pub fn all_deliveries(&self, params: Value) -> Result<Value, KuraError> {
+        let mut rows = self.delivery_rows(&params)?;
+        let mut counts = HashMap::<String,usize>::new();
+        for row in &rows {
+            *counts.entry(row["status"].as_str().unwrap_or_default().to_owned()).or_default() += 1;
+        }
+        let scoped_total = rows.len();
+        if let Some(status) = params["status"].as_str().filter(|s| !s.is_empty()) {
+            rows.retain(|row| row["status"] == status);
+        }
         let total = rows.len();
-        let items: Vec<Value> = rows
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|(_, v)| v)
-            .collect();
-        let next_offset = if offset + items.len() < total {
-            Some(offset + items.len())
-        } else {
-            None
-        };
+        let offset = (params["offset"].as_u64().unwrap_or(0) as usize).min(total);
+        let limit = params["limit"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
+        let items: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
+        let end = offset + items.len();
         Ok(json!({
             "items": items,
             "total": total,
-            "nextOffset": next_offset,
+            "scopedTotal": scoped_total,
+            "counts": counts,
+            "nextOffset": (end < total).then_some(end),
         }))
+    }
+
+    pub fn export_deliveries_csv(&self, params: &Value, target: &Path) -> Result<usize, KuraError> {
+        use kura_storage::{export::export_rows_with_headers, store::HISTORY_CSV_HEADERS};
+        if !target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csv")) {
+            return Err(KuraError::Config("请选择 .csv 文件".into()));
+        }
+        let rows = self.delivery_rows(params)?;
+        let status = params["status"].as_str().filter(|s| !s.is_empty());
+        let filtered: Vec<_> = rows.iter()
+            .filter(|row| status.is_none_or(|s| row["status"] == s)).collect();
+        let mut headers = vec!["account_id", "account_alias"];
+        headers.extend_from_slice(HISTORY_CSV_HEADERS);
+        // The save dialog confirms replacement. A failed write must not destroy an existing file.
+        let temp = target.with_file_name(format!(".history-{}.csv", Uuid::new_v4().simple()));
+        let result = export_rows_with_headers(&temp, &headers, &filtered)
+            .map_err(|e| KuraError::Storage(e.to_string()))
+            .and_then(|count| {
+                fs::rename(&temp, target)?;
+                Ok(count)
+            });
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
 
     pub fn all_replies(&self, params: Value) -> Result<Value, KuraError> {
@@ -1660,17 +1946,20 @@ impl AccountManager {
 
         let mut rows: Vec<(String, Value)> = Vec::new();
         for (meta, svc) in targets {
-            for ev in svc.store().recent_events(limit).unwrap_or_default() {
-                if let Some(lvl) = level_filter {
-                    if !ev.level.eq_ignore_ascii_case(lvl) {
-                        continue;
-                    }
-                }
-                if let Some(after) = after_ts {
-                    if ev.time.as_str() <= after {
-                        continue;
-                    }
-                }
+            let query = params
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let term = if meta.alias.to_lowercase().contains(&query.to_lowercase()) {
+                ""
+            } else {
+                query
+            };
+            for ev in svc
+                .store()
+                .filtered_events(level_filter, after_ts, term, limit)?
+            {
                 let ts = ev.time.clone();
                 let v = json!({
                     "id": ev.id,

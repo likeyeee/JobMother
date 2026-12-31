@@ -538,8 +538,9 @@ impl OpenAiCompatClient {
             .request_json(llm_config, request_id, "/chat/completions", Some(&body), None)
             .await?;
         let done = parse_completed_chat(&raw, "简历分析")?;
-        let profile = ResumeProfile::from_model_json(&done.message)
+        let mut profile = ResumeProfile::from_model_json(&done.message)
             .map_err(|e| KuraError::Ai(e.to_string()))?;
+        profile.ground_suggestions(resume_text);
         Ok((profile, done.usage))
     }
 }
@@ -554,23 +555,24 @@ pub(crate) fn validate_model_params(llm_config: &LlmConfig) -> Result<(), KuraEr
     Ok(())
 }
 
-/// Losslessly convert strict 4-field [`ResumeProfile`] into `kura_types::traits::ResumeProfile`.
+/// Losslessly convert [`ResumeProfile`] into `kura_types::traits::ResumeProfile`.
 pub fn to_types_profile(profile: &ResumeProfile) -> TypesResumeProfile {
     let mut extra = Map::new();
     extra.insert("experiences".into(), json!(profile.experiences));
     extra.insert("strengths".into(), json!(profile.strengths));
+    extra.insert("match_terms".into(), json!(profile.match_terms));
     let mut highlights = profile.experiences.clone();
     highlights.extend(profile.strengths.iter().cloned());
     TypesResumeProfile {
         summary: profile.summary.clone(),
-        target_roles: Vec::new(),
+        target_roles: profile.target_roles.clone(),
         skills: profile.skills.clone(),
         highlights,
         extra,
     }
 }
 
-/// Convert `kura_types::traits::ResumeProfile` back into strict 4-field [`ResumeProfile`].
+/// Convert `kura_types::traits::ResumeProfile` back into [`ResumeProfile`].
 pub fn from_types_profile(profile: &TypesResumeProfile) -> Result<ResumeProfile, KuraError> {
     let experiences = profile
         .extra
@@ -597,6 +599,9 @@ pub fn from_types_profile(profile: &TypesResumeProfile) -> Result<ResumeProfile,
     ResumeProfile {
         summary: profile.summary.clone(),
         skills: profile.skills.clone(),
+        target_roles: profile.target_roles.clone(),
+        match_terms: profile.extra.get("match_terms").and_then(Value::as_array).into_iter()
+            .flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
         experiences,
         strengths,
     }
@@ -668,6 +673,33 @@ impl LlmProvider for OpenAiCompatClient {
         let job = payload
             .get("job")
             .ok_or_else(|| KuraError::Ai("缺少岗位资料，未生成招呼".into()))?;
+        if payload["question_only"] == true {
+            let instructions = payload["instructions"].as_str().unwrap_or_default();
+            let mut messages = crate::greeting::question_messages(job, instructions)?;
+            for attempt in 0..2 {
+                let body = self.build_chat_body(llm_config, messages.clone(), 0.2, true)?;
+                let raw = self
+                    .request_json(
+                        llm_config,
+                        request_id,
+                        "/chat/completions",
+                        Some(&body),
+                        None,
+                    )
+                    .await?;
+                let done = parse_completed_chat(&raw, "岗位提问")?;
+                let choice = serde_json::from_str::<Value>(&done.message).unwrap_or(Value::Null);
+                match crate::greeting::job_question(job["description"].as_str().unwrap_or_default(), &choice) {
+                    Ok(msg) => return Ok(json!({"message":msg,
+                        "evidence":{"topic":choice["topic"],"angle":choice["angle"]},
+                        "usage":done.usage, "finishReason":done.finish_reason})),
+                    Err(e) if attempt==1 => return Err(e),
+                    Err(_) => messages.as_array_mut().expect("question messages").insert(1,
+                        json!({"role":"system","content":"上次没有匹配原文，请直接选取 literalTopics 中的原词。如为空，再选取职位原文中的连续短语。"})),
+                }
+            }
+            return Err(KuraError::Ai("岗位提问未获得有效依据".into()));
+        }
         let resume_obj = payload
             .get("resume")
             .ok_or_else(|| KuraError::Ai("请先分析简历并检查模型与招呼配置".into()))?;
@@ -754,12 +786,39 @@ impl LlmProvider for OpenAiCompatClient {
         request_id: &str,
     ) -> Result<Value, KuraError> {
         validate_model_params(llm_config)?;
-        let effective = reply_request_config(llm_config)?;
         let messages_val = payload
             .get("messages")
             .and_then(Value::as_array)
             .ok_or_else(|| KuraError::Ai("模型配置或会话内容无效，请重新读取对话".into()))?;
         let job = payload.get("job").unwrap_or(&Value::Null);
+        if let Some(options) = payload.get("inquiry_options") {
+            let messages = crate::greeting::build_inquiry_selection(
+                &llm_config.system_prompt,
+                messages_val,
+                job,
+                options,
+            )?;
+            let body = self.build_chat_body(llm_config, messages, 0.1, true)?;
+            let raw = self
+                .request_json(
+                    llm_config,
+                    request_id,
+                    "/chat/completions",
+                    Some(&body),
+                    None,
+                )
+                .await?;
+            let done = parse_completed_chat(&raw, "岗位提问选择")?;
+            let result = serde_json::from_str::<Value>(&done.message).unwrap_or(Value::Null);
+            let code = result["choice"]
+                .as_str()
+                .filter(|s| *s == "MANUAL" || options.get(*s).is_some())
+                .ok_or_else(|| KuraError::Ai("AI 未选择有效的岗位提问，未提交回复".into()))?;
+            return Ok(
+                json!({"message":code, "usage":done.usage,"finishReason":done.finish_reason}),
+            );
+        }
+        let effective = reply_request_config(llm_config)?;
         let built = build_reply_messages(&effective.system_prompt, messages_val, job)?;
         let body = self.build_chat_body(&effective, built, effective.temperature, false)?;
         let raw = self

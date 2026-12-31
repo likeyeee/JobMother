@@ -8,7 +8,7 @@ use crate::js_scripts::{
 use crate::liepin_api::{LiepinChatClient, LiepinTransport as ApiTransport};
 use crate::liepin_chat::{
     bind_chat, build_api_context, build_web_context, chat_header, history_messages,
-    inspect_chat_job, map_api_error, read_dom_chat_state, same_visible_turn, scan_api_inbox,
+    inspect_bound_chat_job, map_api_error, read_dom_chat_state, same_visible_turn, scan_api_inbox,
     scan_web_inbox, send_reply_by_transport, LiepinChatBinding, LiepinReplyState,
 };
 use crate::liepin_search::{
@@ -63,6 +63,34 @@ pub fn liepin_identity(kind: &str, raw_id: &str) -> Result<String, KuraError> {
         ));
     }
     Ok(format!("liepin:{kind}:{raw_id}"))
+}
+
+// A listing can show the legal name and the detail page the brand. The
+// listing name was retained only after both pages proved the same company ID.
+// It is never sufficient to guess an alias from a common substring.
+pub(crate) fn chat_company_matches(job: &Job, header: &str, live_id: &str) -> bool {
+    if header.is_empty() || job.company.trim().is_empty() {
+        return false;
+    }
+    let stored_id = job
+        .extra
+        .get("liepin_company_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !live_id.is_empty() && !stored_id.is_empty() && live_id != stored_id {
+        return false;
+    }
+    if header == job.company {
+        return true;
+    }
+    live_id == stored_id
+        && !stored_id.is_empty()
+        && stored_id.len() <= 20
+        && !stored_id.starts_with('0')
+        && stored_id.bytes().all(|b| b.is_ascii_digit())
+        && job.extra.get("listed_company").and_then(Value::as_str) == Some(header)
+        && job.company.chars().count() >= 4
+        && header.contains(&job.company)
 }
 
 /// Whole-city / separator boundary matcher (`liepin.py::city_matches`).
@@ -147,6 +175,8 @@ struct LiepinCardRow {
     #[serde(default)]
     company: String,
     #[serde(default)]
+    company_id: String,
+    #[serde(default)]
     salary: String,
     #[serde(default)]
     location: String,
@@ -167,6 +197,10 @@ struct LiepinDetailData {
     #[serde(default, rename = "identityConflict")]
     identity_conflict: bool,
     #[serde(default)]
+    unavailable: bool,
+    #[serde(default)]
+    company_id: String,
+    #[serde(default)]
     title: String,
     #[serde(default)]
     company: String,
@@ -183,6 +217,7 @@ struct LiepinDetailData {
 #[derive(Debug, Clone, Default)]
 struct LiepinState {
     search_keyword: String,
+    pinned_city: Option<String>,
     live_urls: HashMap<String, String>,
     search_receipts: Vec<(String, String)>,
     filter_bindings: HashMap<String, String>,
@@ -197,6 +232,7 @@ struct LiepinState {
 
 pub struct LiepinAdapter {
     driver: Option<Arc<dyn BrowserDriver>>,
+    detail_tab: Mutex<Option<Arc<dyn PageHandle>>>,
     state: Mutex<LiepinState>,
     reply_state: Mutex<LiepinReplyState>,
 }
@@ -211,6 +247,7 @@ impl LiepinAdapter {
     pub fn new() -> Self {
         Self {
             driver: None,
+            detail_tab: Mutex::new(None),
             state: Mutex::new(LiepinState::default()),
             reply_state: Mutex::new(LiepinReplyState::default()),
         }
@@ -219,6 +256,7 @@ impl LiepinAdapter {
     pub fn with_driver(driver: Arc<dyn BrowserDriver>) -> Self {
         Self {
             driver: Some(driver),
+            detail_tab: Mutex::new(None),
             state: Mutex::new(LiepinState::default()),
             reply_state: Mutex::new(LiepinReplyState::default()),
         }
@@ -951,9 +989,14 @@ impl LiepinAdapter {
                 return Ok((res, call));
             }
             if Instant::now() >= deadline {
-                return Err(KuraError::LayoutChanged(
-                    "猎聘搜索结果未就绪，请检查城市和网站条件".to_string(),
-                ));
+                let reason = res["reason"].as_str().unwrap_or("unknown");
+                let diag = &res["diagnostic"];
+                let capture = self.read_query_capture(page).await?;
+                return Err(KuraError::LayoutChanged(format!(
+                    "猎聘搜索未就绪（{reason}），区域 {}/{}，可见卡片 {}，网站返回 {}，请求 {}，已收到结果 {}",
+                    diag["rootCount"], diag["mainCount"], diag["visibleCardCount"], diag["responseJobCount"],
+                    capture.reqs, capture.receipt.is_some(),
+                )));
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
@@ -970,7 +1013,14 @@ impl LiepinAdapter {
             )
         };
         let url = page.url().await?;
-        if parse_query_map(&url).get("key").map(Vec::as_slice) != Some(&[kw]) {
+        let query = parse_query_map(&url);
+        let expected_city = self.state.lock().unwrap().pinned_city.clone();
+        if let Some(city) = expected_city {
+            if ["city", "dq"].iter().any(|k| query.get(*k).map(Vec::as_slice) != Some(std::slice::from_ref(&city))) {
+                return Err(KuraError::LayoutChanged("猎聘搜索地区变化，未继续沟通".into()));
+            }
+        }
+        if query.get("key").map(Vec::as_slice) != Some(&[kw]) {
             return Err(KuraError::LayoutChanged(
                 "猎聘搜索关键词发生变化，未继续沟通".to_string(),
             ));
@@ -996,6 +1046,21 @@ impl LiepinAdapter {
         Ok(())
     }
 
+    // Keep the query receipt on the list page. Opening a detail in that same
+    // WebView discards its search state and makes the next preflight impossible.
+    async fn ensure_detail_tab(&self) -> Result<Option<Arc<dyn PageHandle>>, KuraError> {
+        let Some(driver) = &self.driver else { return Ok(None) };
+        let existing = self.detail_tab.lock().unwrap().clone();
+        if let Some(tab) = existing {
+            if !tab.is_closed().await {
+                return Ok(Some(tab));
+            }
+        }
+        let tab = driver.new_page(Platform::Liepin).await?;
+        *self.detail_tab.lock().unwrap() = Some(tab.clone());
+        Ok(Some(tab))
+    }
+
     async fn read_detail_data(
         &self,
         page: &dyn PageHandle,
@@ -1003,6 +1068,8 @@ impl LiepinAdapter {
         timeout_secs: u32,
     ) -> Result<LiepinDetailData, KuraError> {
         canonical_job_url(url)?;
+        let detail = self.ensure_detail_tab().await?;
+        let page = detail.as_deref().unwrap_or(page);
         self.navigate(page, url).await?;
         let deadline = Instant::now() + Duration::from_secs(timeout_secs as u64);
         loop {
@@ -1012,6 +1079,11 @@ impl LiepinAdapter {
                 .await?;
             let data: LiepinDetailData = serde_json::from_value(raw)
                 .map_err(|e| KuraError::LayoutChanged(format!("猎聘详情读取失败：{e}")))?;
+            if data.unavailable {
+                return Err(KuraError::ContactNotStarted(
+                    "猎聘显示该职位已暂停招聘，已跳过".into(),
+                ));
+            }
             if data.identity_conflict {
                 return Err(KuraError::LayoutChanged(
                     "猎聘详情与沟通按钮的职位身份冲突，未发起沟通".to_string(),
@@ -1032,11 +1104,168 @@ impl LiepinAdapter {
     async fn existing_contact(&self, page: &dyn PageHandle) -> Result<bool, KuraError> {
         let val = page
             .evaluate(
-                r#"(() => [...document.querySelectorAll('*')].some(n =>
-  n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden' && !n.children.length && /^(继续聊|继续沟通)$/.test((n.innerText || '').trim())))()"#,
+                r#"(() => [...document.querySelectorAll('.recruiter-container [data-selector="chat-chat"], .btn-main[data-selector="chat-chat"]')].some(n =>
+  n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden' && /^(继续聊|继续沟通)$/.test((n.innerText || '').trim())))()"#,
             )
             .await?;
         Ok(val.as_bool().unwrap_or(false))
+    }
+
+    async fn pin_contact(
+        &self,
+        page: &dyn PageHandle,
+        job: &Job,
+        existing: bool,
+    ) -> Result<(String, Value), KuraError> {
+        // Static job HTML can show an enabled contact link several seconds
+        // before the embedded IM client has registered its event handlers.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut ready = false;
+        loop {
+            self.gate(page).await?;
+            let mounted = page.evaluate(r#"(() => {
+              const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+              return document.readyState === 'complete'
+                && document.querySelectorAll('.im-ui-chat-modal-container').length === 1
+                && [...document.querySelectorAll('.im-ui-basic-entry')].filter(visible).length === 1;
+            })()"#).await? == true;
+            if mounted && ready {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(KuraError::ContactNotStarted(
+                    "猎聘聊天组件未加载完成，未点击沟通入口".into(),
+                ));
+            }
+            ready = mounted;
+            tokio::time::sleep(Duration::from_millis(260)).await;
+        }
+        let token = Uuid::new_v4().simple().to_string();
+        let expected_id = job.job_id.strip_prefix("liepin:").unwrap_or(&job.job_id);
+        let source = page
+            .evaluate_with_arg(
+                r#"args => {
+  const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden');
+  let controls = [...document.querySelectorAll('.recruiter-container [data-selector="chat-chat"]')].filter(e => vis(e) && /^(聊一聊|继续聊|继续沟通)$/.test((e.innerText || '').trim()));
+  if (!controls.length) controls = [...document.querySelectorAll('[data-selector="chat-chat"]')].filter(e => vis(e) && /^(聊一聊|继续聊|继续沟通)$/.test((e.innerText || '').trim()));
+  if (controls.length !== 1) return null;
+  const e = controls[0], label=e.innerText.trim();
+  const entry = document.querySelector('.im-ui-basic-entry');
+  if (!vis(entry)) return null;
+  e.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'});
+  if (args.existing ? !['继续聊','继续沟通'].includes(label) : label!=='聊一聊') return null;
+  let params; try { params = JSON.parse(e.getAttribute('data-params') || '{}'); } catch { return null; }
+  if (String(params.jobKind) + ':' + String(params.jobId) !== args.id || !params.imId || !params.recruiterName) return null;
+  const c = window.$CONFIG || {};
+  if (String(c.jobId) !== String(params.jobId) || !(String(c.jobKind) === String(params.jobKind) || (String(c.jobKind) === '6' && String(params.jobKind) === '2'))) return null;
+  const raw = e.getAttribute('data-params');
+  const companyId = String(c.compId || '');
+  const displayKey = String(c.jobKind) + ':' + String(c.jobId);
+  document.querySelectorAll('[data-kura-liepin-contact]').forEach(n => n.removeAttribute('data-kura-liepin-contact'));
+  e.setAttribute('data-kura-liepin-contact', args.token);
+  e[Symbol.for('deliverdesk.actionGuard')] = () => vis(entry) && entry.isConnected && e.isConnected &&
+    String(window.$CONFIG?.jobKind) + ':' + String(window.$CONFIG?.jobId) === displayKey
+    && String(window.$CONFIG?.compId || '') === companyId
+    && e.getAttribute('data-params') === raw && e.innerText.trim() === label
+    && ![...document.querySelectorAll('.im-ui-chat-container')].some(n => n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden');
+  return { token: args.token, jobKey: args.id, displayKey, companyId, id: String(params.imId), name: String(params.recruiterName), existing: args.existing };
+}"#,
+                json!({ "id": expected_id, "token": token, "existing":existing }),
+            )
+            .await?;
+        let cid = source.get("id").and_then(Value::as_str).unwrap_or("");
+        let cname = source.get("name").and_then(Value::as_str).unwrap_or("");
+        if source.is_null() || cid.is_empty() || cid.len() > 200 {
+            return Err(KuraError::LayoutChanged(
+                "猎聘聊一聊入口缺少明确的职位或招聘者标记，未点击".to_string(),
+            ));
+        }
+        let recruiter = job.recruiter.split(['·', '\n']).next().unwrap_or("").trim();
+        if !recruiter.is_empty() && recruiter != cname {
+            return Err(KuraError::LayoutChanged(
+                "猎聘聊一聊入口的招聘者与详情不一致，未点击".to_string(),
+            ));
+        }
+        if existing
+            && (!job.reply_contact_id.is_empty() && cid != job.reply_contact_id
+                || recruiter.is_empty())
+        {
+            return Err(KuraError::ConversationChanged(
+                "猎聘原联系人无法核对，未打开会话".into(),
+            ));
+        }
+        Ok((token, source))
+    }
+
+    async fn reopen_chat(
+        &self,
+        page: &dyn PageHandle,
+        job: &Job,
+        config: &Config,
+    ) -> Result<(), KuraError> {
+        canonical_job_url(&job.url)?;
+        self.navigate(page, &job.url).await?;
+        let deadline =
+            Instant::now() + Duration::from_secs(config.browser.timeout_seconds.min(10) as u64);
+        loop {
+            self.gate(page).await?;
+            if self.existing_contact(page).await? {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(KuraError::ConversationChanged(
+                    "猎聘原职位没有显示继续聊，未发起新沟通".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let data = page
+            .evaluate(&format!("({LIEPIN_DETAIL_SCRIPT_JS})(document.body)"))
+            .await?;
+        if data["title"] != job.title
+            || data["company"] != job.company
+            || liepin_identity(
+                data["kind"].as_str().unwrap_or(""),
+                data["id"].as_str().unwrap_or(""),
+            )? != job.job_id
+        {
+            return Err(KuraError::ConversationChanged(
+                "猎聘职位编号、公司或名称与历史不一致".into(),
+            ));
+        }
+        let (token, source) = self.pin_contact(page, job, true).await?;
+        let point = page
+            .evaluate_with_arg(
+                r#"tok => {
+          const n=document.querySelector(`[data-kura-liepin-contact="${tok}"]`);
+          if (!n?.[Symbol.for('deliverdesk.actionGuard')]?.()) return null;
+          n.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'});
+          n[Symbol.for('deliverdesk.clickTarget')]=tok;
+          const r=n.getBoundingClientRect();
+          return {x:r.x+r.width/2,y:r.y+r.height/2};
+        }"#,
+                json!(token),
+            )
+            .await?;
+        let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) else {
+            return Err(KuraError::ConversationChanged(
+                "猎聘原会话入口已变更".into(),
+            ));
+        };
+        page.click_guarded(&token, x, y).await?;
+        self.bind_greeting_chat(page, job, Some(&source), config.browser.timeout_seconds)
+            .await?;
+        let until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < until {
+            let loaded = self.greeting_chat_state(page, job, "", false).await?;
+            if loaded["ready"] == true && loaded["own"].as_array().is_some_and(|a| !a.is_empty()) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
+        Err(KuraError::ConversationChanged(
+            "猎聘会话记录未加载完整，未继续".into(),
+        ))
     }
 
     async fn bind_greeting_chat(
@@ -1063,26 +1292,47 @@ impl LiepinAdapter {
             .unwrap_or(&job.reply_contact_id);
 
         let deadline = Instant::now() + Duration::from_secs(timeout_secs as u64);
+        let mut mismatch = "会话头部、编辑框或联系人未唯一显示";
         let header = loop {
             self.gate(page).await?;
             if let Some(h) = chat_header(page, require_contact).await? {
                 let recruiter_ok = recruiter.is_empty() || h.name == recruiter;
                 let contact_ok = contact_id.is_empty() || h.id.is_empty() || h.id == contact_id;
-                if h.title == job.title && h.company == job.company && recruiter_ok && contact_ok {
+                let company_ok = chat_company_matches(
+                    job,
+                    &h.company,
+                    source.and_then(|s| s["companyId"].as_str()).unwrap_or(""),
+                );
+                if h.title == job.title && company_ok && recruiter_ok && contact_ok {
                     break h;
                 }
+                mismatch = if h.title != job.title {
+                    "职位标题不一致"
+                } else if !company_ok {
+                    "公司名称不一致"
+                } else {
+                    "招聘者与原职位不一致"
+                };
             }
             if Instant::now() >= deadline {
                 return Err(KuraError::LayoutChanged(
-                    "猎聘聊天头部的职位或招聘者尚未对应目标；未发送 Kura 招呼，请核对网站默认招呼"
-                        .to_string(),
+                    if source.is_some_and(|s| s["existing"] == true) {
+                        format!("猎聘已投会话暂时无法核对，{mismatch}。未发送回复，原投递记录不变")
+                    } else {
+                        format!("猎聘新会话暂时无法核对，{mismatch}。未发送配置招呼，请核对网站默认招呼")
+                    },
                 ));
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         };
 
         let token = bind_chat(page, &header, require_contact, source).await?;
-        let (data, _) = inspect_chat_job(page, &header, &token).await?;
+        let (data, actual_url) = inspect_bound_chat_job(page, &header, &token, Some(job)).await?;
+        if actual_url != canonical_job_url(&job.url)?.1 {
+            return Err(KuraError::LayoutChanged(
+                "猎聘会话的原职位链接已变化，未继续".into(),
+            ));
+        }
         let d_kind = data.get("kind").and_then(Value::as_str).unwrap_or("");
         let d_id = data.get("id").and_then(Value::as_str).unwrap_or("");
         if liepin_identity(d_kind, d_id)? != job.job_id {
@@ -1097,7 +1347,11 @@ impl LiepinAdapter {
             LiepinChatBinding {
                 job_id: job.job_id.clone(),
                 token,
-                contact_id: header.id,
+                contact_id: if header.id.is_empty() {
+                    contact_id.to_owned()
+                } else {
+                    header.id
+                },
                 require_contact,
                 api_owner: None,
                 api_peer: None,
@@ -1213,8 +1467,16 @@ impl PlatformAdapter for LiepinAdapter {
             st.query_fingerprint = None;
         }
         self.start_query_capture(page).await?;
+        // Use the site's verified search link for known cities. Other locations
+        // continue through the city picker and the same query/receipt checks.
+        let pinned_city = match config.search.city.as_str() {
+            "杭州" => Some("070020"),
+            _ => None,
+        };
+        self.state.lock().unwrap().pinned_city = pinned_city.map(str::to_owned);
+        let area = pinned_city.unwrap_or("410");
         let url = format!(
-            "{JOBS_URL}?key={}&currentPage=0&dq=410&city=410",
+            "{JOBS_URL}?key={}&currentPage=0&dq={area}&city={area}",
             percent_encode_strict(keyword)
         );
         self.navigate(page, &url).await?;
@@ -1233,8 +1495,16 @@ impl PlatformAdapter for LiepinAdapter {
         }
 
         let (mut before, _) = self.wait_results(page, config, None, None).await?;
-        let mut filters: Vec<(String, String)> =
-            vec![("城市".to_string(), config.search.city.clone())];
+        let mut filters: Vec<(String, String)> = Vec::new();
+        if pinned_city.is_none() {
+            filters.push(("城市".to_string(), config.search.city.clone()));
+        } else {
+            self.confirm_search(page).await?;
+            let (_, receipt, _) = self.query_receipt(page, None).await?;
+            if receipt.as_ref().and_then(|r| r.query.get("dq")).map(String::as_str) != pinned_city {
+                return Err(KuraError::LayoutChanged("猎聘城市与查询回执不一致，未开始投递".into()));
+            }
+        }
         for (k, v) in &config.search.filters {
             filters.push((k.clone(), v.clone()));
         }
@@ -1315,7 +1585,9 @@ impl PlatformAdapter for LiepinAdapter {
         let mut seen = HashSet::new();
         let res = async {
             for mut row in rows {
-                if row.url.is_empty() {
+                if row.url.is_empty() || (!row.location.is_empty()
+                    && !city_matches(&row.location, &config.search.city))
+                {
                     continue;
                 }
                 let (_, url) = canonical_job_url(&row.url)?;
@@ -1324,9 +1596,14 @@ impl PlatformAdapter for LiepinAdapter {
                     || row.title.is_empty()
                     || row.company.is_empty()
                 {
-                    let data = self
+                    let data = match self
                         .read_detail_data(page, &url, config.browser.timeout_seconds)
-                        .await?;
+                        .await
+                    {
+                        Ok(data) => data,
+                        Err(KuraError::ContactNotStarted(_)) => continue,
+                        Err(e) => return Err(e),
+                    };
                     if capture_active
                         && !row.id.is_empty()
                         && !row.kind.is_empty()
@@ -1362,6 +1639,10 @@ impl PlatformAdapter for LiepinAdapter {
                     .insert(key.clone(), url.clone());
                 let mut job = Job::new(key.clone(), row.title, row.company, url);
                 job.platform = Platform::Liepin;
+                if !row.company_id.is_empty() {
+                    job.extra
+                        .insert("liepin_company_id".into(), json!(row.company_id));
+                }
                 job.salary = row.salary;
                 job.location = row.location;
                 job.recruiter = row.recruiter;
@@ -1384,6 +1665,11 @@ impl PlatformAdapter for LiepinAdapter {
                     );
                 }
                 jobs.push(job);
+            }
+            if jobs.is_empty() && bound.get("kind").and_then(Value::as_str) == Some("cards") {
+                return Err(KuraError::LayoutChanged(
+                    "猎聘有搜索结果，但没有同时匹配城市和公开链接的职位".into(),
+                ));
             }
             Ok(jobs)
         }
@@ -1437,9 +1723,21 @@ impl PlatformAdapter for LiepinAdapter {
                 "猎聘详情的职位 ID 与候选记录不一致，未发起沟通".to_string(),
             ));
         }
-        if data.company != job.company {
+        let same_id = !data.company_id.is_empty()
+            && job.extra.get("liepin_company_id").and_then(Value::as_str)
+                == Some(data.company_id.as_str());
+        if !data.company_id.is_empty() && job.extra.contains_key("liepin_company_id") && !same_id {
             return Err(KuraError::LayoutChanged(
-                "猎聘详情的公司名称与候选记录不一致，未发起沟通".to_string(),
+                "猎聘列表与详情的公司编号不一致，未发起沟通".into(),
+            ));
+        }
+        if data.company != job.company
+            && !(same_id
+                && data.company.chars().count() >= 4
+                && job.company.contains(&data.company))
+        {
+            return Err(KuraError::ContactNotStarted(
+                "猎聘列表与详情的公司名称不同，无法通过公司编号核实，已跳过".into(),
             ));
         }
         static BRACKET_RE: OnceLock<Regex> = OnceLock::new();
@@ -1457,6 +1755,12 @@ impl PlatformAdapter for LiepinAdapter {
         }
         let mut updated = job.clone();
         updated.title = data.title;
+        if data.company != job.company {
+            updated
+                .extra
+                .insert("listed_company".into(), json!(job.company));
+            updated.company = data.company;
+        }
         updated.description = data.description;
         if !data.salary.is_empty() {
             updated.salary = data.salary;
@@ -1464,7 +1768,8 @@ impl PlatformAdapter for LiepinAdapter {
         if !data.recruiter.is_empty() {
             updated.recruiter = data.recruiter;
         }
-        updated.contacted = self.existing_contact(page).await?;
+        let detail = self.detail_tab.lock().unwrap().clone();
+        updated.contacted = self.existing_contact(detail.as_deref().unwrap_or(page)).await?;
         Ok(updated)
     }
 
@@ -1480,14 +1785,25 @@ impl PlatformAdapter for LiepinAdapter {
             st.greeting_binding = None;
         }
         self.confirm_search(page).await?;
+        let detail = self.detail_tab.lock().unwrap().clone();
+        let page = detail.as_deref().unwrap_or(page);
         self.gate(page).await?;
         let raw = page
             .evaluate(&format!("({LIEPIN_DETAIL_SCRIPT_JS})(document.body)"))
             .await?;
         let data: LiepinDetailData = serde_json::from_value(raw)
             .map_err(|_| KuraError::LayoutChanged("猎聘详情读取失败".to_string()))?;
-        if liepin_identity(&data.kind, &data.id)? != job.job_id {
-            return Err(KuraError::LayoutChanged("猎聘沟通前职位已变化".to_string()));
+        if liepin_identity(&data.kind, &data.id)? != job.job_id
+            || data.title != job.title
+            || data.company != job.company
+            || data.external
+            || data.unavailable
+            || !chat_company_matches(job, &data.company, &data.company_id)
+            || job.extra.contains_key("listed_company") && data.company_id.is_empty()
+        {
+            return Err(KuraError::LayoutChanged(
+                "猎聘沟通前职位或公司身份已变化，未点击沟通".to_string(),
+            ));
         }
         if self.existing_contact(page).await? {
             return Err(KuraError::NeedsAttention(
@@ -1507,45 +1823,7 @@ impl PlatformAdapter for LiepinAdapter {
                 "猎聘详情已有打开的会话，请先处理后再发起新招呼".to_string(),
             ));
         }
-        let token = Uuid::new_v4().simple().to_string();
-        let expected_id = job.job_id.strip_prefix("liepin:").unwrap_or(&job.job_id);
-        let source = page
-            .evaluate_with_arg(
-                r#"args => {
-  const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden');
-  let controls = [...document.querySelectorAll('.recruiter-container [data-selector="chat-chat"]')].filter(e => vis(e) && /聊/.test(e.innerText || ''));
-  if (!controls.length) controls = [...document.querySelectorAll('[data-selector="chat-chat"]')].filter(e => vis(e) && /聊/.test(e.innerText || ''));
-  if (controls.length !== 1) return null;
-  const e = controls[0];
-  let params; try { params = JSON.parse(e.getAttribute('data-params') || '{}'); } catch { return null; }
-  if (String(params.jobKind) + ':' + String(params.jobId) !== args.id || !params.imId || !params.recruiterName) return null;
-  const c = window.$CONFIG || {};
-  if (String(c.jobId) !== String(params.jobId) || !(String(c.jobKind) === String(params.jobKind) || (String(c.jobKind) === '6' && String(params.jobKind) === '2'))) return null;
-  const raw = e.getAttribute('data-params');
-  const displayKey = String(c.jobKind) + ':' + String(c.jobId);
-  document.querySelectorAll('[data-kura-liepin-contact]').forEach(n => n.removeAttribute('data-kura-liepin-contact'));
-  e.setAttribute('data-kura-liepin-contact', args.token);
-  e[Symbol.for('deliverdesk.actionGuard')] = () => String(window.$CONFIG?.jobKind) + ':' + String(window.$CONFIG?.jobId) === displayKey
-    && e.getAttribute('data-params') === raw && e.innerText.trim() === '聊一聊'
-    && ![...document.querySelectorAll('.im-ui-chat-container')].some(n => n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden');
-  return { token: args.token, jobKey: args.id, displayKey, id: String(params.imId), name: String(params.recruiterName) };
-}"#,
-                json!({ "id": expected_id, "token": token }),
-            )
-            .await?;
-        let cid = source.get("id").and_then(Value::as_str).unwrap_or("");
-        let cname = source.get("name").and_then(Value::as_str).unwrap_or("");
-        if source.is_null() || cid.is_empty() || cid.len() > 200 {
-            return Err(KuraError::LayoutChanged(
-                "猎聘聊一聊入口缺少明确的职位或招聘者标记，未点击".to_string(),
-            ));
-        }
-        let recruiter = job.recruiter.split(['·', '\n']).next().unwrap_or("").trim();
-        if !recruiter.is_empty() && recruiter != cname {
-            return Err(KuraError::LayoutChanged(
-                "猎聘聊一聊入口的招聘者与详情不一致，未点击".to_string(),
-            ));
-        }
+        let (token, source) = self.pin_contact(page, job, false).await?;
         self.state.lock().unwrap().prepared = Some((job.job_id.clone(), token, source));
         Ok(())
     }
@@ -1557,6 +1835,9 @@ impl PlatformAdapter for LiepinAdapter {
         message: Option<&str>,
         config: &Config,
     ) -> Result<SendResult, KuraError> {
+        self.confirm_search(page).await?;
+        let detail = self.detail_tab.lock().unwrap().clone();
+        let page = detail.as_deref().unwrap_or(page);
         let prepared = self.state.lock().unwrap().prepared.take();
         let Some((p_job, contact_tok, source)) = prepared else {
             return Err(KuraError::ContactNotStarted(
@@ -1570,7 +1851,7 @@ impl PlatformAdapter for LiepinAdapter {
         }
         let btn = page
             .evaluate_with_arg(
-                r#"tok => { const e = document.querySelector(`[data-kura-liepin-contact="${tok}"]`); if (!e) return null; const r = e.getBoundingClientRect(); e.setAttribute('data-kura-target', tok); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }"#,
+                r#"tok => { const e = document.querySelector(`[data-kura-liepin-contact="${tok}"]`); if (!e) return null; const r = e.getBoundingClientRect(); e.setAttribute('data-kura-target', tok); e[Symbol.for('deliverdesk.clickTarget')] = tok; return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }"#,
                 json!(contact_tok),
             )
             .await?;
@@ -1741,7 +2022,7 @@ impl PlatformAdapter for LiepinAdapter {
 
         let send_pt = page
             .evaluate_with_arg(
-                r#"tok => { const b = document.querySelector(`[data-kura-liepin-greeting-send="${tok}"]`); if (!b) return null; const r = b.getBoundingClientRect(); b.setAttribute('data-kura-target', tok + '-greet'); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }"#,
+                r#"tok => { const b = document.querySelector(`[data-kura-liepin-greeting-send="${tok}"]`); if (!b) return null; const r = b.getBoundingClientRect(); b.setAttribute('data-kura-target', tok + '-greet'); b[Symbol.for('deliverdesk.clickTarget')] = tok + '-greet'; return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }"#,
                 json!(token),
             )
             .await?;
@@ -1802,6 +2083,8 @@ impl PlatformAdapter for LiepinAdapter {
         job: &Job,
         config: &Config,
     ) -> Result<(), KuraError> {
+        let detail = self.detail_tab.lock().unwrap().clone();
+        let page = detail.as_deref().unwrap_or(page);
         if job.platform != Platform::Liepin || config.platform != Platform::Liepin {
             return Err(KuraError::NeedsAttention(
                 "猎聘当前平台与批准目标不一致，未继续投递".to_string(),
@@ -1836,25 +2119,30 @@ impl PlatformAdapter for LiepinAdapter {
         &self,
         page: &dyn PageHandle,
         job: &Job,
+        expected: Option<&str>,
+        _config: &Config,
     ) -> Result<SendResult, KuraError> {
-        let state = self.greeting_chat_state(page, job, "", false).await?;
-        if state.get("ready").and_then(Value::as_bool) == Some(true)
-            && state
-                .get("delivered")
-                .and_then(Value::as_array)
-                .map(|a| !a.is_empty())
-                .unwrap_or(false)
-        {
-            let first = state
-                .get("delivered")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-                .map(String::from);
+        let text = expected.filter(|m| !m.trim().is_empty()).ok_or_else(||
+            KuraError::NeedsAttention("没有保存招呼原文，保留待核对状态".into()))?;
+        if self.state.lock().unwrap().greeting_binding.is_none() {
+            self.reopen_chat(page, job, _config).await?;
+        }
+        let state = self.greeting_chat_state(page, job, text, false).await?;
+        if state["ready"] == true && state["matching"].as_u64() == Some(1) {
             return Ok(SendResult::new(
                 SendStatus::Sent,
-                "只读核验：猎聘目标会话的原文与送达回执一致",
-                first,
+                "只读核验：猎聘同一职位会话中唯一招呼原文与送达回执一致",
+                Some(text.to_owned()),
+            ));
+        }
+        if state["ready"] == true
+            && state["matching"].as_u64() == Some(0)
+            && state["own"].as_array().is_some_and(|v| !v.is_empty())
+        {
+            return Ok(SendResult::new(
+                SendStatus::Partial,
+                "只读核验：原职位会话有己方记录，但未找到所选招呼的唯一送达回执。未补发",
+                None,
             ));
         }
         Err(KuraError::NeedsAttention(
@@ -1869,6 +2157,15 @@ impl PlatformAdapter for LiepinAdapter {
         job: &Job,
         config: &Config,
     ) -> Result<ConversationData, KuraError> {
+        let active = self
+            .reply_state
+            .lock()
+            .unwrap()
+            .bindings
+            .contains_key(page.id());
+        if !active && config.auto_reply.liepin_transport != LiepinTransport::Api {
+            self.reopen_chat(page, job, config).await?;
+        }
         let binding = self
             .reply_state
             .lock()
@@ -1876,21 +2173,35 @@ impl PlatformAdapter for LiepinAdapter {
             .bindings
             .get(page.id())
             .cloned()
-            .ok_or_else(|| KuraError::ConversationChanged("猎聘会话尚未核对，请重新读取对话".into()))?;
-        if binding.job_id != job.job_id || binding.contact_id != job.reply_contact_id {
+            .ok_or_else(|| {
+                KuraError::ConversationChanged("猎聘会话尚未核对，请重新读取对话".into())
+            })?;
+        if binding.job_id != job.job_id
+            || (!job.reply_contact_id.is_empty() && binding.contact_id != job.reply_contact_id)
+        {
             return Err(KuraError::ConversationChanged(
                 "猎聘会话尚未核对，请重新读取对话".to_string(),
             ));
         }
-        match config.auto_reply.liepin_transport {
+        let transport = if config.auto_reply.liepin_transport == LiepinTransport::Hybrid
+            && self.reply_state.lock().unwrap().client.is_none()
+        {
+            LiepinTransport::Web
+        } else {
+            config.auto_reply.liepin_transport
+        };
+        match transport {
             LiepinTransport::Web => {
                 let dom_state = read_dom_chat_state(page, &binding, "", false).await?;
-                Ok(build_web_context(
+                let ctx = build_web_context(
                     &dom_state,
                     job,
                     &binding.contact_id,
                     config.llm.context_messages as usize,
-                ))
+                );
+                self.reply_state.lock().unwrap().last_expected_context =
+                    Some(ctx.fingerprint.clone());
+                Ok(ctx)
             }
             LiepinTransport::Hybrid | LiepinTransport::Api => {
                 let client = self
@@ -1941,7 +2252,31 @@ impl PlatformAdapter for LiepinAdapter {
         config: &Config,
     ) -> Result<SendResult, KuraError> {
         let client_opt = self.reply_state.lock().unwrap().client.clone();
-        send_reply_by_transport(page, &self.reply_state, job, text, config, client_opt).await
+        let mut effective = config.clone();
+        if effective.auto_reply.liepin_transport == LiepinTransport::Hybrid && client_opt.is_none()
+        {
+            effective.auto_reply.liepin_transport = LiepinTransport::Web;
+        }
+        let mut linked = job.clone();
+        if linked.reply_contact_id.is_empty() {
+            let state = self.reply_state.lock().unwrap();
+            if let Some(b) = state
+                .bindings
+                .get(page.id())
+                .filter(|b| b.job_id == job.job_id)
+            {
+                linked.reply_contact_id = b.contact_id.clone();
+            }
+        }
+        send_reply_by_transport(
+            page,
+            &self.reply_state,
+            &linked,
+            text,
+            &effective,
+            client_opt,
+        )
+        .await
     }
 
     async fn inbox_scan(
@@ -1985,6 +2320,33 @@ impl PlatformAdapter for LiepinAdapter {
 
     async fn cleanup(&self, _page: &dyn PageHandle) -> Result<(), KuraError> {
         self.state.lock().unwrap().prepared = None;
+        let detail = self.detail_tab.lock().unwrap().take();
+        if let Some(tab) = detail {
+            tab.close().await?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod company_identity_tests {
+    use super::*;
+
+    #[test]
+    fn chat_uses_only_the_exact_list_name_and_same_public_company_id() {
+        let mut job = Job::new("liepin:1:1", "电商主播", "甲乙科技", "");
+        assert!(chat_company_matches(&job, "甲乙科技", ""));
+        let name = "杭州甲乙科技股份有限公司";
+        assert!(!chat_company_matches(&job, name, ""));
+        job.extra.insert("listed_company".into(), json!(name));
+        assert!(!chat_company_matches(&job, name, ""));
+        job.extra.insert("liepin_company_id".into(), json!("1234"));
+        assert!(chat_company_matches(&job, name, "1234"));
+        assert!(!chat_company_matches(&job, name, "1235"));
+        assert!(!chat_company_matches(&job, "甲乙科技", "1235"));
+        assert!(!chat_company_matches(&job, name, ""));
+        assert!(!chat_company_matches(&job, "杭州甲乙科技有限公司", "1234"));
+        assert!(!chat_company_matches(&job, "甲乙", "1234"));
+        assert!(!chat_company_matches(&job, "", "1234"));
     }
 }

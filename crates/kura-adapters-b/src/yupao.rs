@@ -511,7 +511,7 @@ pub fn contact_outcome(
                     matches!(e.post_type, None | Some(0))
                 }
             }
-            "init" => true,
+            "init" => !resume && matches!(e.post_type, None | Some(0)),
             "email" => resume,
             _ => false,
         }
@@ -540,6 +540,24 @@ pub fn contact_outcome(
             return Some(refused(e));
         }
     }
+    // Session initialization and contact permission alone never prove a
+    // resume was sent. Wait for an explicit receipt for this job.
+    if resume {
+        if let Some(failure) = found
+            .iter()
+            .rev()
+            .find(|e| e.code != Some(0) || !e.dialog.is_empty())
+        {
+            return Some(refused(failure));
+        }
+        return final_poll.then(|| ContactOutcome {
+            status: "unknown".into(),
+            note: "鱼泡网未确认本职位的附件简历已发出，需核对，不能自动重发".into(),
+            stop: false,
+            settled: true,
+            conversation: String::new(),
+        });
+    }
     let called = found
         .iter()
         .copied()
@@ -556,11 +574,7 @@ pub fn contact_outcome(
             } else {
                 "（未读到联系接口回执）"
             };
-            let done = if resume {
-                "简历已发送"
-            } else {
-                "免费聊已建立会话"
-            };
+            let done = "免费聊已建立会话";
             return Some(ContactOutcome {
                 status: "sent".to_string(),
                 note: format!("鱼泡网确认{done}{how}"),
@@ -800,11 +814,9 @@ pub fn request_problem(req: &Value, wanted_keyword: &str, wanted_area: &str, wan
     if areas != [wanted_area] && !(wanted_area == NATIONWIDE && areas.is_empty()) {
         return Some("鱼泡网列表接口的搜索地区与本次任务不一致".to_string());
     }
-    let req_has_occ = req
-        .get("occ")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty());
-    if req_has_occ != !wanted_occ.is_empty() {
+    let actual_occ: HashSet<_> = req.get("occ").and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_str).collect();
+    if actual_occ != wanted_occ.iter().map(String::as_str).collect() {
         return Some("鱼泡网列表接口的工种条件与本次任务不一致".to_string());
     }
     if req.get("salary").and_then(|v| v.as_str()).unwrap_or("") != wanted_salary {
@@ -1024,24 +1036,104 @@ const block = (n) => n.addEventListener('click', event => {
 }, {capture: true, once: true});
 "#;
 
-pub fn card_script(target: &Value) -> String {
-    let t = serde_json::to_string(target).expect("target JSON");
+// The server's initial payload can contain jobs no longer in the hydrated
+// left column. Only return cards the user can still select on this search.
+fn visible_card_ids_script() -> String {
     format!(
-        "(() => {{\n{PAGE_PRELUDE}\nconst x = {t};\nconst right = document.getElementById('mainR');\nconst links = [...document.querySelectorAll('a[href*=\"/zhaogong/\"]')].filter(a => idOf(a));\nconst others = links.filter(a => idOf(a) !== x.jobId);\nconst cardOf = a => {{ let node = a; for (let up = a.parentElement; up && up !== document.body; up = up.parentElement) {{ if (others.some(o => up.contains(o)) || (right && !right.contains(a) && up.contains(right))) break; node = up; }} return node; }};\nconst chat = /^(免费聊|继续聊|聊一聊)$/;\nconst controls = card => [...card.querySelectorAll('*')].filter(n => visible(n) && chat.test(norm(n.innerText)) && ![...n.children].some(c => chat.test(norm(c.innerText))));\nconst cards = [];\nfor (const a of links.filter(a => idOf(a) === x.jobId && visible(a))) {{ const card = cardOf(a); if (!cards.some(c => c.card === card)) cards.push({{card, panel: !!(right && right.contains(a)), controls: controls(card)}}); }}\nif (!cards.length) return {{count: 0, reason: '当前鱼泡网列表中没有该职位的卡片'}};\nconst offered = cards.filter(c => c.controls.length), listed = offered.filter(c => !c.panel);\nconst chosen = listed.length ? listed : offered;\nif (!chosen.length) return {{count: 0, reason: ''}};\nif (chosen.length > 1 || chosen[0].controls.length > 1) return {{count: 2, reason: '该职位卡片上有多个沟通按钮'}};\nconst {{card, controls: [button]}} = chosen[0];\nconst shown = norm(card.innerText);\nconst scoped = typeof x.approvedTitle === 'string';\nconst ownLinks = links.filter(a => card.contains(a) && idOf(a) === x.jobId && visible(a));\nlet titleNodes = [];\nif (scoped) {{ if (chosen[0].panel) titleNodes = [...card.querySelectorAll('h1')].filter(visible); else {{ titleNodes = ownLinks.flatMap(a => [...a.querySelectorAll('.accjh')].filter(visible)); if (!titleNodes.length) titleNodes = ownLinks.filter(a => norm(a.innerText) === x.approvedTitle); }} }}\nconst titleNode = titleNodes.length === 1 ? titleNodes[0] : null;\nconst titleLink = ownLinks.length === 1 ? ownLinks[0] : null;\nconst exactTitle = () => !!titleNode && titleNode.isConnected && card.contains(titleNode) && visible(titleNode) && norm(titleNode.innerText) === x.approvedTitle && !!titleLink && titleLink.isConnected && card.contains(titleLink) && idOf(titleLink) === x.jobId;\nconst titled = scoped ? exactTitle() : !!x.title && (shown.includes(x.title) || (x.title.length >= 8 && shown.includes(x.title.slice(0, 8))));\nconst ours = () => [...card.querySelectorAll('a[href*=\"/zhaogong/\"]')].some(a => idOf(a) === x.jobId) || (card.matches('a[href*=\"/zhaogong/\"]') && idOf(card) === x.jobId);\nconst safe = () => button.isConnected && card.isConnected && visible(button) && norm(button.innerText) === '免费聊' && ours() && !modalShown();\nbutton[guard] = safe;\nif (x.arm && titled && button[guard]()) block(button);\nbutton.setAttribute('data-kura-yupao-chat', x.token);\nreturn {{count: 1, text: norm(button.innerText), titled, modal: modalShown(), panel: chosen[0].panel}};\n}})()"
+        r#"(() => {{
+{PAGE_PRELUDE}
+const right = document.getElementById('mainR');
+if (!right || !visible(right) || !location.pathname.startsWith('/topic/')) return [];
+return [...document.querySelectorAll('a[href*="/zhaogong/"]')]
+  .filter(a => a.origin === location.origin && visible(a) && !right.contains(a))
+  .map(idOf).filter(Boolean);
+}})()"#
     )
+}
+
+// Modern two-column search keeps a single contact button in #mainR. Pin both
+// the visible result and the selected detail. Never click a nearby result's CTA.
+const SEARCH_CARD: &str = r#"
+const right = document.getElementById('mainR');
+const links = () => [...document.querySelectorAll('a[href*="/zhaogong/"]')]
+  .filter(a => a.origin === location.origin && idOf(a) && visible(a));
+const onList = () => location.protocol === 'https:' && location.hostname === 'www.yupao.com'
+  && location.pathname.startsWith('/topic/') && right?.isConnected && visible(right);
+const fail = reason => ({count:0,reason});
+if (!onList() || !x.jobId || !x.title || !x.company) return fail('未能核对鱼泡网搜索结果及详情栏');
+const exact = (n, value) => !!n && visible(n) && norm(n.innerText) === value;
+const listLinks = () => links().filter(a => !right.contains(a) && idOf(a) === x.jobId);
+const hits = listLinks();
+if (hits.length === 0 && links().some(a => !right.contains(a))) {
+  return {count:0,missing:true,reason:'鱼泡网列表更新后已不含此职位，未发起联系'};
+}
+if (hits.length !== 1) return fail('当前鱼泡网列表中没有唯一的目标职位卡片');
+const anchor = hits[0], card = anchor.parentElement;
+const company = box => [...box.querySelectorAll('a[href*="/qiye/"]')].some(a => a.origin === location.origin && exact(a,x.company));
+const listOK = () => anchor.isConnected && listLinks()[0] === anchor && listLinks().length === 1
+  && card?.contains(anchor) && !links().some(a => card.contains(a) && idOf(a)!==x.jobId)
+  && [anchor,...anchor.querySelectorAll('*')].some(t => exact(t,x.title)) && company(card);
+if (!listOK()) return fail('鱼泡网左侧卡片标题或公司与目标不符');
+const selected = () => {
+  const detail = links().filter(a => right.contains(a));
+  const titles = [...right.querySelectorAll('h1')].filter(visible);
+  return detail.length === 1 && idOf(detail[0]) === x.jobId
+    && titles.length === 1 && exact(titles[0],x.title) && company(right);
+};
+if (!selected()) {
+  if (!x.select) return fail('鱼泡网右侧详情的编号、标题或公司未对应目标卡片');
+  if (modalShown() || card.tagName !== 'DIV' || !card.onclick
+      || card.querySelector('button,[role="button"],textarea,input')
+      || /免费聊|继续聊|聊一聊|电话联系|发送简历|立即申请/.test(norm(card.innerText)))
+    return fail('无法安全选择鱼泡网左侧职位');
+  // The title is a link to a separate public page. The surrounding row selects
+  // the right-hand pane without navigating or initiating contact.
+  card.click();
+  return {selecting:true};
+}
+const labels = /^(免费聊|继续聊|聊一聊)$/;
+const controls = () => [...right.querySelectorAll('*')].filter(n => visible(n) &&
+  labels.test(norm(n.innerText)) && ![...n.children].some(c => labels.test(norm(c.innerText))));
+const found = controls();
+const info = links().find(a => right.contains(a) && idOf(a)===x.jobId)?.parentElement;
+const paragraphs = [...(info?.children || [])].filter(n => visible(n) && !n.children.length &&
+  n.tagName==='DIV' && norm(n.innerText).length>=40);
+const description = paragraphs.length === 1 ? paragraphs[0].innerText.slice(0,20000) : '';
+if (found.length!==1) return {shown:true,count:found.length,reason:found.length?'鱼泡网详情栏出现多个联系按钮':'',description};
+const button=found[0];
+const safe=()=>onList() && listOK() && selected() && controls().length===1 && controls()[0]===button
+  && exact(button,'免费聊') && !modalShown() && !button.closest('a[href], [disabled], [aria-disabled="true"]');
+if(x.arm && safe()){
+  button[guard]=safe;
+  const attempt = {token:x.token,clicked:false};
+  window[Symbol.for('kura.yupao.freeChatAttempt')] = attempt;
+  button.addEventListener('click', ev => {
+    if (!safe()) { ev.preventDefault(); ev.stopImmediatePropagation(); return; }
+    attempt.clicked=true;
+  },{capture:true,once:true});
+  button.setAttribute('data-kura-yupao-chat', x.token);
+}
+return {shown:true,count:1,text:norm(button.innerText),titled:true,modal:modalShown(),panel:true,description};
+"#;
+
+pub fn card_script(target: &Value) -> String {
+    format!("(() => {{\n{PAGE_PRELUDE}\nconst x = {target};\n{SEARCH_CARD}\n}})()")
 }
 
 pub fn select_card_script(target: &Value) -> String {
-    let t = serde_json::to_string(target).expect("target JSON");
-    format!(
-        "(() => {{\n{PAGE_PRELUDE}\nconst x = {t};\nconst right = document.getElementById('mainR');\nconst shown = !!right && [...right.querySelectorAll('a[href*=\"/zhaogong/\"]')].some(a => idOf(a) === x.jobId);\nconst links = [...document.querySelectorAll('a[href*=\"/zhaogong/\"]')].filter(a => idOf(a) === x.jobId && visible(a) && !(right && right.contains(a)));\nif (shown || !links.length) return {{shown, count: links.length}};\nconst link = links[0];\nlink[guard] = () => link.isConnected && visible(link) && idOf(link) === x.jobId && !modalShown();\nblock(link);\nlink.setAttribute('data-kura-yupao-select', x.token);\nreturn {{shown, count: links.length}};\n}})()"
-    )
+    let mut x = target.clone();
+    x["select"] = json!(true);
+    card_script(&x)
 }
 
-pub fn resume_button_script(job_id: &str, token: &str) -> String {
-    let t = serde_json::to_string(&json!({ "jobId": job_id, "token": token })).expect("target JSON");
+fn resume_button_script(job: &Job, token: &str) -> String {
+    let t = serde_json::to_string(&json!({
+        "jobId": job.job_id.trim_start_matches("yupao:"), "token":token,
+        "title":norm(&job.title), "company":norm(&job.company)
+    }))
+    .expect("target JSON");
     format!(
-        "(() => {{\n{PAGE_PRELUDE}\nconst x = {t};\nconst here = () => (jobPath.exec(location.pathname) || [])[1] === x.jobId;\nconst found = [...document.querySelectorAll('*')].filter(n => visible(n) && norm(n.innerText) === '发送简历' && ![...n.children].some(c => norm(c.innerText) === '发送简历')).filter(n => {{ const a = n.closest('a[href*=\"/zhaogong/\"]'); return !a || idOf(a) === x.jobId; }});\nif (found.length !== 1 || !here()) return {{count: here() ? found.length : 0, modal: modalShown()}};\nconst button = found[0];\nbutton[guard] = () => button.isConnected && visible(button) && norm(button.innerText) === '发送简历' && here() && !modalShown();\nblock(button);\nbutton.setAttribute('data-kura-yupao-resume', x.token);\nreturn {{count: 1, modal: modalShown()}};\n}})()"
+        "(() => {{\n{PAGE_PRELUDE}\nconst x = {t};\nconst here = () => location.origin === 'https://www.yupao.com' && (jobPath.exec(location.pathname) || [])[1] === x.jobId && [...document.querySelectorAll('h1')].filter(e=>visible(e) && norm(e.innerText)===x.title).length===1 && [...document.querySelectorAll('a[href*=\"/qiye/\"]')].some(a=>visible(a) && a.origin===location.origin && norm(a.innerText)===x.company);\nconst found = [...document.querySelectorAll('*')].filter(n => visible(n) && norm(n.innerText) === '发送简历' && ![...n.children].some(c => norm(c.innerText) === '发送简历')).filter(n => {{ const a = n.closest('a[href*=\"/zhaogong/\"]'); return !a || idOf(a) === x.jobId; }});\nif (found.length !== 1 || !here()) return {{count: here() ? found.length : 0, modal: modalShown()}};\nconst button = found[0];\nbutton[guard] = () => button.isConnected && visible(button) && norm(button.innerText) === '发送简历' && here() && !modalShown();\nblock(button);\nbutton.setAttribute('data-kura-yupao-resume', x.token);\nreturn {{count: 1, modal: modalShown()}};\n}})()"
     )
 }
 
@@ -1056,14 +1148,24 @@ pub const CLOSE_DRAWER_SCRIPT: &str = r#"(() => {
   const visible = n => { if (!n || !n.isConnected) return false; const style = getComputedStyle(n), rect = n.getBoundingClientRect(); return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 1 && rect.height > 1; };
   const editable = 'textarea, [contenteditable="true"], [contenteditable=""]';
   const guard = Symbol.for('deliverdesk.actionGuard');
-  const drawers = [...document.querySelectorAll('.ant-drawer-open, .ant-drawer-content-wrapper, [class*="drawer"]')].filter(d => visible(d) && d.querySelector(editable));
+  const editors = root => [...root.querySelectorAll(editable)].filter(visible);
+  const drawers = [...document.querySelectorAll('.ant-drawer-open, .ant-drawer-content-wrapper, [class*="drawer"]')].filter(d => visible(d) && editors(d).length);
   const top = drawers.filter(d => !drawers.some(o => o !== d && o.contains(d)));
   if (top.length !== 1) return {found: top.length > 0, token: ''};
-  const close = '.ant-drawer-close, [aria-label="Close"], [aria-label="关闭"], [class*="close"]';
-  const found = [...top[0].querySelectorAll(close)].filter(n => visible(n) && !n.querySelector(close) && n.getBoundingClientRect().width < 80 && n.getBoundingClientRect().height < 80);
-  if (found.length !== 1) return {found: true, token: ''};
+  const root = top[0];
+  const closeButtons = () => [...new Set([...root.querySelectorAll(
+    '.ant-drawer-close, [aria-label="Close"], [aria-label="关闭"], [class*="close"]'
+  )].map(n => n.closest('button,[role="button"],.ant-drawer-close') || n)
+    .filter(n => root.contains(n) && visible(n) && !n.closest('a[href], [disabled], [aria-disabled=true]')
+      && n.getBoundingClientRect().width < 80 && n.getBoundingClientRect().height < 80))];
+  const found = closeButtons();
+  if (found.length !== 1) return {found: true, token: '', count:found.length};
+  const intact=()=>editors(root).length === 1 && ![...root.querySelectorAll(editable)]
+    .some(e => String(e.value ?? e.innerText ?? '').replace(/[\u200b\ufeff]/g,'').trim());
+  if(!intact()) return {found:true,token:'',draft:true};
   const token = crypto.randomUUID();
-  found[0][guard] = () => found[0].isConnected && visible(found[0]);
+  found[0][guard] = () => found[0].isConnected && visible(found[0]) && top[0].contains(found[0])
+    && closeButtons().length === 1 && closeButtons()[0] === found[0] && intact();
   found[0].setAttribute('data-kura-yupao-close', token);
   return {found: true, token};
 })()"#;
@@ -1084,7 +1186,7 @@ use tokio::sync::Mutex;
 use crate::job58_im::input_ready_script;
 use crate::yupao_im::{
     arm_editor_script, arm_send_script, chat_url, editor_text_script, identity_script,
-    normalize as im_norm, peer_of,
+    peer_of,
 };
 
 pub const CAPTURE_CHANNEL: &str = "yupao";
@@ -1119,12 +1221,14 @@ struct YupaoRuntime {
     target_url: String,
     rows: Vec<YupaoRow>,
     row_index: HashMap<String, usize>,
+    details: HashMap<String, Value>,
     contacts: Vec<ContactEvent>,
     risk: Option<RiskSignal>,
     halted_reason: Option<String>,
     detail_opened_at: Option<tokio::time::Instant>,
     seq: usize,
     pages_seen: usize,
+    pinned_reply: Option<(String, String, String)>,
 }
 
 /// 鱼泡直聘 (Yupao) adapter implementing `PlatformAdapter` (`is_list_bound = true`, free-chat ONLY).
@@ -1156,6 +1260,74 @@ impl YupaoAdapter {
             let seq = ev.seq as usize;
             if seq > st.seq {
                 st.seq = seq;
+            }
+            if ev.kind == "yupao" {
+                // CaptureHub supplies normalized pages and receipts together in a single event.
+                if let Some(risk) = ev.payload.get("risk").filter(|v| !v.is_null()) {
+                    let signal: RiskSignal = serde_json::from_value(risk.clone())
+                        .map_err(|_| KuraError::NeedsAttention("鱼泡网安全状态无法确认，已停止".into()))?;
+                    if signal.stop {
+                        st.halted_reason = Some(stop_note(&signal));
+                        st.risk = Some(signal);
+                        return Err(KuraError::NeedsAttention(st.halted_reason.clone().unwrap_or_default()));
+                    }
+                }
+                for detail in ev.payload["details"].as_array().into_iter().flatten() {
+                    if let Some(id) = detail["jobId"].as_str() {
+                        st.details.insert(format!("yupao:{id}"), detail.clone());
+                    }
+                }
+                for item in ev.payload["contacts"].as_array().into_iter().flatten() {
+                    let receipt: ContactEvent = serde_json::from_value(item.clone())
+                        .map_err(|_| KuraError::LayoutChanged("鱼泡网沟通回执格式不正确".into()))?;
+                    if receipt.seq > after as usize {
+                        st.contacts.push(receipt);
+                    }
+                }
+                let excess = st.contacts.len().saturating_sub(200);
+                st.contacts.drain(..excess);
+                for batch in ev.payload["pages"].as_array().into_iter().flatten() {
+                    if batch["code"].as_i64() != Some(0) {
+                        continue;
+                    }
+                    if request_problem(&batch["conditions"], &st.search_keyword, &st.expected_area,
+                        &st.expected_occ, &st.expected_salary, &st.expected_settlement).is_some() {
+                        continue;
+                    }
+                    st.pages_seen += 1;
+                    for item in batch["items"].as_array().into_iter().flatten() {
+                        let string = |key: &str| item[key].as_str().unwrap_or_default().to_owned();
+                        let job_id = string("jobId");
+                        if job_id.is_empty() || !job_id.bytes().all(|b| b.is_ascii_digit()) {
+                            continue;
+                        }
+                        let key = format!("yupao:{job_id}");
+                        let row = YupaoRow {
+                            job_id,
+                            biz_id: string("bizId"),
+                            title: plain(&string("title"), 500),
+                            company: norm(&string("company")),
+                            salary: string("salary"),
+                            location: string("address"),
+                            description: plain(&string("description"), 20000),
+                            recruiter: string("recruiter"),
+                            ended: item["ended"].as_bool().unwrap_or_default(),
+                            is_im: item["isIm"].as_bool().unwrap_or_default(),
+                            is_look: item["isLook"].as_bool().unwrap_or_default(),
+                            tags: item["tags"].as_array().into_iter().flatten()
+                                .filter_map(|t| t["name"].as_str().map(norm)).collect(),
+                            ..Default::default()
+                        };
+                        if let Some(&idx) = st.row_index.get(&key) {
+                            st.rows[idx] = row;
+                        } else {
+                            let idx = st.rows.len();
+                            st.row_index.insert(key, idx);
+                            st.rows.push(row);
+                        }
+                    }
+                }
+                continue;
             }
             let path = ev
                 .payload
@@ -1416,18 +1588,55 @@ impl YupaoAdapter {
     }
 
     /// Opt-in `发送简历` after an established free chat (single or preselected default attachment only).
-    pub async fn send_resume_opt_in(
+    async fn send_resume_opt_in(
         &self,
         page: &dyn PageHandle,
         job: &Job,
         config: &Config,
     ) -> Result<SendResult, KuraError> {
-        self.enforce_detail_gap(config).await?;
+        if !config.message.yupao_send_resume
+            || job.platform != Platform::Yupao
+            || job.company.trim().is_empty()
+            || job.company == NO_COMPANY
+            || job.title.trim().is_empty()
+            || !job
+                .extra
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !peer_of(s).is_empty())
+            || !kura_types::models::canonical_job_url(&job.url)
+                .is_ok_and(|(id, _)| id == job.job_id)
+        {
+            return Err(KuraError::ContactNotStarted(
+                "鱼泡网未确认附件授权或新建会话，未发送附件".into(),
+            ));
+        }
+        if !page.reset_capture(CAPTURE_CHANNEL).await? {
+            return Err(KuraError::ContactNotStarted(
+                "鱼泡网无法读取附件回执，未发送".into(),
+            ));
+        }
         page.goto(&job.url).await?;
-        self.gate(page, false).await?;
         let job_num = job.job_id.trim_start_matches("yupao:");
         let tok = uuid::Uuid::new_v4().simple().to_string();
-        let btn = page.evaluate(&resume_button_script(job_num, &tok)).await?;
+        let until = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds.min(8) as u64);
+        let btn = loop {
+            self.gate(page, false).await?;
+            if let Some(detail) = self.state.lock().await.details.get(&job.job_id) {
+                if detail["posted"] == true || detail["ended"] == true {
+                    return Err(KuraError::ContactNotStarted(
+                        "鱼泡网职位已投递或已结束，未发送附件".into(),
+                    ));
+                }
+            }
+            let state = page.evaluate(&resume_button_script(job, &tok)).await?;
+            if state["count"] == 1 || state["modal"] == true || tokio::time::Instant::now() >= until
+            {
+                break state;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        };
         if btn.get("count").and_then(|v| v.as_u64()) != Some(1) {
             return Err(KuraError::ContactNotStarted(
                 "鱼泡网详情页没有唯一可用的“发送简历”按钮，未发送简历".into(),
@@ -1474,30 +1683,14 @@ impl YupaoAdapter {
                     None,
                 ));
             }
-            if !chosen && attach_count.is_some_and(|c| c > 1) {
-                let atok = uuid::Uuid::new_v4().simple().to_string();
-                let armed = page.evaluate(&arm_attachment_script(&atok)).await?;
-                if armed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                    crate::click_selector(page, &format!("[data-kura-yupao-attachment=\"{atok}\"]"))
-                        .await?;
-                    chosen = true;
-                } else {
-                    let reason = armed
-                        .get("reason")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("未识别到默认附件简历");
-                    return Ok(SendResult::new(
-                        SendStatus::NotSent,
-                        format!("鱼泡网账号有多份附件简历，{reason}，Kura 未代为选择，未发送简历"),
-                        None,
-                    ));
-                }
-            }
             if let Some(o) = outcome {
                 if o.stop {
                     return Err(KuraError::NeedsAttention(o.note));
                 }
-                let status = o.status.parse::<SendStatus>().unwrap_or(SendStatus::Unknown);
+                let status = o
+                    .status
+                    .parse::<SendStatus>()
+                    .unwrap_or(SendStatus::Unknown);
                 return Ok(SendResult::new(status, o.note, None));
             }
             let gstate = self.gate(page, false).await?;
@@ -1506,6 +1699,25 @@ impl YupaoAdapter {
                     "鱼泡网弹出付费或扣次确认窗口；{PAID_NOTE}"
                 )));
             }
+            if !chosen && attach_count.is_some_and(|c| c >= 1) {
+                let atok = uuid::Uuid::new_v4().simple().to_string();
+                let armed = page.evaluate(&arm_attachment_script(&atok)).await?;
+                if armed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    crate::click_selector(page, &format!("[data-kura-yupao-attachment=\"{atok}\"]"))
+                        .await?;
+                    chosen = true;
+                } else if armed["shown"] == true {
+                    let reason = armed
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("未识别到默认附件简历");
+                    return Ok(SendResult::new(
+                        SendStatus::NotSent,
+                        format!("鱼泡网附件选择受阻，{reason}，未代为选择或确认"),
+                        None,
+                    ));
+                }
+            }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
         Ok(SendResult::new(
@@ -1513,6 +1725,134 @@ impl YupaoAdapter {
             "已点击发送简历，但未读到明确回执；结果待核对，不会自动重发",
             None,
         ))
+    }
+
+    async fn open_chat(
+        &self, page: &dyn PageHandle, job: &Job, conv: &str, config: &Config, sending: bool,
+    ) -> Result<Value,KuraError> {
+        if peer_of(conv).is_empty() {
+            return Err(KuraError::ConversationChanged("无法核对鱼泡会话".into()));
+        }
+        let pinned = self.state.lock().await.pinned_reply.clone();
+        let reuse = pinned
+            .as_ref()
+            .is_some_and(|(id, p, _)| id == &job.job_id && p == page.id());
+        if !reuse {
+            if !page.reset_capture(CAPTURE_CHANNEL).await? {
+                return Err(KuraError::ConversationChanged("无法核对鱼泡会话".into()));
+            }
+            page.goto(&chat_url(conv))
+                .await
+                .map_err(|_| KuraError::LayoutChanged("鱼泡网会话加载失败".into()))?;
+        }
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds.min(15) as u64);
+        let mut issue = "未取得该职位的会话信息".to_owned();
+        loop {
+            self.gate(page, false).await?;
+            let data = page.read_capture(CAPTURE_CHANNEL, 0).await?;
+            let last = data
+                .iter()
+                .flat_map(|ev| ev.payload["contacts"].as_array().into_iter().flatten())
+                .rfind(|r| r["kind"] == "chat");
+            if let Some(info) = last {
+                if info["conversationId"] != conv || info["code"] != 0 ||
+                    info["jobId"] != job.job_id.trim_start_matches("yupao:") {
+                    return Err(KuraError::ConversationChanged("鱼泡会话与目标职位编号不一致".into()));
+                }
+                if sending && info["send"] != true {
+                    return Err(KuraError::ConversationChanged("平台未确认此会话可以发送文字".into()));
+                }
+                let names: Vec<&str> = [info["name"].as_str().unwrap_or_default(),info["remark"].as_str().unwrap_or_default(),
+                    job.recruiter.split(" · ").next().unwrap_or_default()].into_iter()
+                    .filter(|s| s.trim().chars().count() >= 2).collect();
+                let target = json!({"conversation":conv,"names":names,"title":norm(&job.title)});
+                let identity = page.evaluate(&identity_script(&target)).await?;
+                if identity["reason"] == "" {
+                    return Ok(target);
+                }
+                issue = identity["reason"].as_str().unwrap_or("会话未就绪").to_owned();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(KuraError::ConversationChanged(format!("鱼泡网{issue}")));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    /// If the process stopped between a contact click and saving its receipt,
+    /// inspect the site's own conversation list. Names alone never identify a job.
+    async fn find_existing_conversation(
+        &self,
+        page: &dyn PageHandle,
+        job: &Job,
+        config: &Config,
+    ) -> Result<Option<String>, KuraError> {
+        if !page.reset_capture(CAPTURE_CHANNEL).await? {
+            return Ok(None);
+        }
+        page.goto("https://www.yupao.com/chat/").await?;
+        let end = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds.min(7) as u64);
+        let num = job.job_id.trim_start_matches("yupao:");
+        loop {
+            self.gate(page, false).await?;
+            let mut ids = HashSet::new();
+            let mut loaded = false;
+            for event in page.read_capture(CAPTURE_CHANNEL, 0).await? {
+                for list in event.payload["contacts"].as_array().into_iter().flatten() {
+                    if list["kind"] != "convs" || list["code"] != 0 {
+                        continue;
+                    }
+                    loaded = true;
+                    for item in list["items"].as_array().into_iter().flatten() {
+                        if item["jobId"] != num {
+                            continue;
+                        }
+                        if let Some(id) = item["conversationId"].as_str() {
+                            let peer = peer_of(id);
+                            if !peer.is_empty() && item["peer"] == peer {
+                                ids.insert(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            if loaded {
+                return Ok(if ids.len() == 1 {
+                    ids.into_iter().next()
+                } else {
+                    None
+                });
+            }
+            if tokio::time::Instant::now() >= end {
+                return Ok(None);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn verify_chat(
+        &self, page: &dyn PageHandle, job: &Job, conv: &str, text: &str, config: &Config,
+    ) -> Result<SendResult, KuraError> {
+        let mut target = self.open_chat(page, job, conv, config, false).await?;
+        target["text"] = json!(outgoing(text));
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds.min(8) as u64);
+        while tokio::time::Instant::now() < deadline {
+            self.gate(page, false).await?;
+            let result = page.evaluate(&crate::yupao_im::receipt_script(&target)).await?;
+            if result["matching"] == 1 && result["saved"] == true {
+                return Ok(SendResult::new(
+                    SendStatus::Sent,
+                    "鱼泡网重新打开同一职位会话，确认己方文字原文和送达回执",
+                    Some(outgoing(text)),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        Ok(SendResult::new(SendStatus::Partial,
+            "已建立会话，未核实鱼泡网招呼原文与送达回执，不会自动重发", None))
     }
 
     fn ingest_next_data(&self, state: &Value, rt: &mut YupaoRuntime) {
@@ -1688,16 +2028,53 @@ impl PlatformAdapter for YupaoAdapter {
             st.target_url = target.clone();
             st.rows.clear();
             st.row_index.clear();
+            st.details.clear();
+            st.contacts.clear();
             st.pages_seen = 0;
             st.seq = 0;
         }
         page.goto(&target).await?;
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds as u64);
+        loop {
+            self.gate(page, false).await?;
+            let current = page.url().await?;
+            if search_state(&current).is_some() && search_state(&current) == search_state(&target) {
+                let next = page.evaluate(NEXT_STATE_SCRIPT).await?;
+                let mut st = self.state.lock().await;
+                if st.pages_seen == 0 && next.pointer("/props/keywords").or_else(|| next.pointer("/query/keywords"))
+                    .and_then(Value::as_str) == Some(keyword)
+                    && next.pointer("/props/listJob").is_some_and(Value::is_array)
+                {
+                    self.ingest_next_data(&next, &mut st);
+                    st.pages_seen = st.pages_seen.max(1);
+                }
+                if st.pages_seen > 0 {
+                    return Ok(());
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(KuraError::LayoutChanged("鱼泡网列表与关键词、地区未能匹配，未投递".into()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn next_results(
+        &self,
+        page: &dyn PageHandle,
+        _config: &Config,
+    ) -> Result<bool, KuraError> {
         self.gate(page, false).await?;
-        let next = page.evaluate(NEXT_STATE_SCRIPT).await?;
-        let mut st = self.state.lock().await;
-        self.ingest_next_data(&next, &mut st);
-        st.pages_seen = 1;
-        Ok(())
+        let wanted = self.state.lock().await.target_url.clone();
+        if search_state(&wanted).is_none()
+            || search_state(&page.url().await?) != search_state(&wanted)
+        {
+            return Ok(false);
+        }
+        let more = self.scroll_next_bursts(page).await?;
+        self.gate(page, false).await?;
+        Ok(more && search_state(&page.url().await?) == search_state(&wanted))
     }
 
     async fn iter_jobs(
@@ -1708,10 +2085,44 @@ impl PlatformAdapter for YupaoAdapter {
     ) -> Result<Vec<Job>, KuraError> {
         self.gate(page, false).await?;
         self.sync_captures(page).await?;
+        let wanted = self.state.lock().await.target_url.clone();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut previous = Vec::new();
+        let listed = loop {
+            if search_state(&wanted).is_none()
+                || search_state(&page.url().await?) != search_state(&wanted)
+            {
+                return Err(KuraError::LayoutChanged(
+                    "鱼泡网列表搜索条件已变化，未采集".into(),
+                ));
+            }
+            self.sync_captures(page).await?;
+            let current: Vec<String> =
+                serde_json::from_value(page.evaluate(&visible_card_ids_script()).await?)
+                    .map_err(|_| KuraError::LayoutChanged("鱼泡网职位列表格式发生变化".into()))?;
+            if !current.is_empty() && current == previous {
+                let st = self.state.lock().await;
+                if st.rows.iter().any(|r| current.contains(&r.job_id)) {
+                    break current;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                self.gate(page, false).await?;
+                if current.is_empty() && self.state.lock().await.rows.is_empty() {
+                    return Ok(Vec::new());
+                }
+                return Err(KuraError::LayoutChanged(
+                    "鱼泡网未能核对当前列表与搜索结果，未投递".into(),
+                ));
+            }
+            previous = current;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            self.gate(page, false).await?;
+        };
         let st = self.state.lock().await;
         let mut jobs = Vec::new();
         for row in &st.rows {
-            if row.ended || row.title.is_empty() {
+            if row.ended || row.title.is_empty() || !listed.contains(&row.job_id) {
                 continue;
             }
             let url = if row.biz_id.is_empty() {
@@ -1756,31 +2167,66 @@ impl PlatformAdapter for YupaoAdapter {
         job: &Job,
         config: &Config,
     ) -> Result<Job, KuraError> {
-        self.check_risk(page).await?;
-        let existing = {
-            let st = self.state.lock().await;
-            st.row_index
-                .get(&job.job_id)
-                .map(|&idx| st.rows[idx].clone())
-        };
-        if let Some(row) = existing.filter(|r| !r.description.is_empty()) {
-            let mut updated = job.clone();
-            updated.description = row.description;
-            return Ok(updated);
+        self.gate(page, false).await?;
+        let num = job.job_id.trim_start_matches("yupao:");
+        let target = json!({
+            "jobId":num, "title":norm(&job.title), "company":norm(&job.company), "arm":false
+        });
+        let wanted = self.state.lock().await.target_url.clone();
+        if job.company == NO_COMPANY || job.company.trim().is_empty()
+            || search_state(&wanted).is_none()
+            || search_state(&page.url().await?) != search_state(&wanted) {
+            return Err(KuraError::LayoutChanged("鱼泡网搜索条件或公司身份无法核对".into()));
         }
         self.enforce_detail_gap(config).await?;
-        page.goto(&job.url).await?;
-        self.gate(page, false).await?;
-        let next = page.evaluate(NEXT_STATE_SCRIPT).await?;
-        let mut updated = job.clone();
-        if let Some(desc) = next
-            .get("props")
-            .and_then(|p| p.get("ppJobInfo"))
-            .and_then(|j| j.get("desc"))
-            .and_then(|v| v.as_str())
-        {
-            updated.description = plain(desc, 20000);
+        // Select only the non-action part of the left-hand card. Reading the
+        // public standalone page in this tab used to destroy the results list.
+        let mut panel = page.evaluate(&select_card_script(&target)).await?;
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds.min(8) as u64);
+        if panel["selecting"] == true {
+            loop {
+                self.gate(page, false).await?;
+                panel = page.evaluate(&card_script(&target)).await?;
+                if panel["shown"] == true || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            }
         }
+        if panel["missing"] == true {
+            self.gate(page, false).await?;
+            if search_state(&page.url().await?) == search_state(&wanted) {
+                return Err(KuraError::ContactNotStarted(
+                    "鱼泡网列表更新后已不含此职位，未发起联系".into(),
+                ));
+            }
+        }
+        if panel["shown"] != true {
+            return Err(KuraError::LayoutChanged(panel["reason"].as_str()
+                .unwrap_or("未能核对鱼泡网职位详情").to_string()));
+        }
+        self.gate(page, false).await?;
+        let mut updated = job.clone();
+        if let Some(detail) = self.state.lock().await.details.get(&job.job_id).cloned() {
+            let field = |name: &str| detail[name].as_str().unwrap_or("").trim();
+            if (!field("title").is_empty() && !same_title(field("title"), &job.title))
+                || (!field("company").is_empty() && norm(field("company")) != norm(&job.company))
+                || detail["ended"] == true {
+                return Err(KuraError::LayoutChanged("鱼泡网详情与左侧职位不一致或已下架".into()));
+            }
+            updated.contacted |= detail["isIm"] == true || detail["posted"] == true;
+            if !field("recruiter").is_empty() {
+                updated.recruiter = field("recruiter").to_owned();
+            }
+            if !field("description").is_empty() {
+                updated.description = plain(field("description"), 20000);
+            }
+        }
+        if updated.description.trim().is_empty() {
+            updated.description = plain(panel["description"].as_str().unwrap_or_default(),20000);
+        }
+        updated.contacted |= panel["text"] == "继续聊";
         Ok(updated)
     }
 
@@ -1797,6 +2243,7 @@ impl PlatformAdapter for YupaoAdapter {
             .evaluate(&card_script(&json!({
                 "jobId": job_num,
                 "title": norm(&job.title),
+                "company": norm(&job.company),
                 "token": token,
                 "arm": false,
             })))
@@ -1807,7 +2254,8 @@ impl PlatformAdapter for YupaoAdapter {
         let modal = card.get("modal").and_then(|v| v.as_bool()).unwrap_or(false);
         let reason = card.get("reason").and_then(|v| v.as_str()).unwrap_or("");
         match evaluate_chat_control(count, text, titled, modal, reason) {
-            FreeChatDecision::AllowFreeChat | FreeChatDecision::AlreadyContacted => Ok(()),
+            FreeChatDecision::AllowFreeChat => Ok(()),
+            FreeChatDecision::AlreadyContacted => Err(KuraError::ContactNotStarted("鱼泡网目标职位已沟通".into())),
             FreeChatDecision::RefusePaidOrUnknown(msg) => Err(KuraError::ContactNotStarted(msg)),
             FreeChatDecision::LayoutError(msg) => Err(KuraError::LayoutChanged(msg)),
         }
@@ -1817,16 +2265,23 @@ impl PlatformAdapter for YupaoAdapter {
         &self,
         page: &dyn PageHandle,
         job: &Job,
-        _message: Option<&str>,
+        message: Option<&str>,
         config: &Config,
     ) -> Result<SendResult, KuraError> {
         self.gate(page, false).await?;
+        if config.message.mode != MessageMode::Platform {
+            let problem = text_problem(&outgoing(message.unwrap_or_default()), None);
+            if !problem.is_empty() {
+                return Err(KuraError::ContactNotStarted(format!("鱼泡网招呼{problem}，未发起免费聊")));
+            }
+        }
         let job_num = job.job_id.trim_start_matches("yupao:");
         let token = uuid::Uuid::new_v4().simple().to_string();
         let card = page
             .evaluate(&card_script(&json!({
                 "jobId": job_num,
                 "title": norm(&job.title),
+                "company": norm(&job.company),
                 "token": token,
                 "arm": true,
             })))
@@ -1852,6 +2307,7 @@ impl PlatformAdapter for YupaoAdapter {
             }
             FreeChatDecision::AllowFreeChat => {}
         }
+        self.gate(page,false).await?;
         let mark = self.state.lock().await.seq;
         crate::click_selector(page, &format!("[data-kura-yupao-chat=\"{token}\"]"))
             .await?;
@@ -1891,79 +2347,117 @@ impl PlatformAdapter for YupaoAdapter {
             .parse::<SendStatus>()
             .unwrap_or(SendStatus::Unknown);
         let mut note = outcome.note;
-        if status == SendStatus::Sent {
-            let _ = page.evaluate(CLOSE_DRAWER_SCRIPT).await;
-            if config.message.yupao_send_resume {
-                let r = self.send_resume_opt_in(page, job, config).await?;
-                note = format!("{note}；附件简历：{}", r.note);
+        if status == SendStatus::Unknown {
+            let click_observed = page.evaluate_with_arg(
+                "t => { const a=window[Symbol.for('kura.yupao.freeChatAttempt')]; return a?.token===t && a.clicked; }",
+                json!(token)).await.unwrap_or(Value::Null);
+            if click_observed != true {
+                note = "鱼泡网未捕获目标按钮的点击事件，也没收到平台回执，需核对".into();
             }
+        }
+        if status == SendStatus::Sent {
+            if config.message.mode == MessageMode::Platform {
+                let mut receipt = SendResult::new(SendStatus::Contacted,
+                    format!("{note}；仅确认建联，未确认平台自动招呼送达"), None);
+                receipt.conversation_id = Some(outcome.conversation);
+                return Ok(receipt);
+            }
+            let mut bound = job.clone();
+            if peer_of(&outcome.conversation).is_empty() {
+                return Ok(SendResult::new(SendStatus::Partial,
+                    format!("{note}；无法核对会话，未发送配置文字"), None));
+            }
+            bound.extra.insert("conversationId".into(), json!(outcome.conversation));
+            let result = self.send_custom(page, &bound, message.unwrap_or_default(), config).await;
+            let mut receipt = match result {
+                Ok(mut r) => {
+                    if !r.status.is_success() { r.status = SendStatus::Partial; }
+                    r.note = format!("{note}；{}", r.note);
+                    r
+                }
+                Err(err) => SendResult::new(SendStatus::Partial,
+                    format!("{note}；文字未确认：{}", err.clean_message()),None)
+            };
+            receipt.conversation_id = Some(outcome.conversation);
+            return Ok(receipt);
         } else if status == SendStatus::Unknown {
-            note.push_str(UNCONFIRMED);
+            note.push_str("，不会自动重复发起");
         }
         Ok(SendResult::new(status, note, None))
+    }
+
+    async fn post_delivery(
+        &self,
+        page: &dyn PageHandle,
+        job: &Job,
+        config: &Config,
+    ) -> Result<SendResult, KuraError> {
+        if !config.message.yupao_send_resume {
+            return Err(KuraError::ContactNotStarted("未启用鱼泡附件简历".into()));
+        }
+        let driver = self.driver.as_ref().ok_or_else(|| {
+            KuraError::ContactNotStarted("无法为鱼泡附件打开独立职位页，未发送".into())
+        })?;
+        self.enforce_detail_gap(config).await?;
+        let tab = driver.new_page(Platform::Yupao).await?;
+        let isolated = YupaoAdapter::new(None);
+        let result = isolated.send_resume_opt_in(tab.as_ref(), job, config).await;
+        if result.as_ref().is_ok_and(|r| r.status.is_success())
+            || result.as_ref().is_err_and(|e| e.is_not_dispatched())
+        {
+            let _ = tab.close().await;
+            let _ = page.show().await;
+        }
+        result
     }
 
     async fn verify_approved_job(
         &self,
         page: &dyn PageHandle,
         job: &Job,
-        _config: &Config,
+        config: &Config,
     ) -> Result<(), KuraError> {
-        self.gate(page, false).await?;
-        let next = page.evaluate(NEXT_STATE_SCRIPT).await?;
-        let job_num = job.job_id.trim_start_matches("yupao:");
-        let actual_id = next
-            .get("props")
-            .and_then(|p| p.get("ppJobInfo"))
-            .and_then(|j| j.get("id"))
-            .map(|v| match v {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => String::new(),
-            })
-            .unwrap_or_default();
-        if !actual_id.is_empty() && actual_id != job_num {
-            return Err(KuraError::NeedsAttention(
-                "鱼泡网当前公开详情不是批准职位，未发起免费聊".into(),
-            ));
-        }
-        Ok(())
+        self.preflight(page,job,config).await
     }
 
     async fn delivery_receipt(
         &self,
         page: &dyn PageHandle,
         job: &Job,
+        expected: Option<&str>,
+        config: &Config,
     ) -> Result<SendResult, KuraError> {
-        let cur = page.url().await?;
-        if cur != job.url {
-            page.goto(&job.url).await?;
+        if let (Some(text), Some(conv)) = (expected, job.extra.get("conversationId").and_then(Value::as_str)) {
+            if !peer_of(conv).is_empty() {
+                return self.verify_chat(page,job,conv,text,config).await;
+            }
         }
         self.gate(page, false).await?;
-        let next = page.evaluate(NEXT_STATE_SCRIPT).await?;
-        let is_im = next
-            .get("props")
-            .and_then(|p| p.get("jobInfo"))
-            .and_then(|j| j.get("isIm"))
-            .and_then(|v| v.as_bool())
-            == Some(true);
-        if is_im {
-            return Ok(SendResult::new(
-                SendStatus::Sent,
-                "只读核验：鱼泡网详情页显示该职位已沟通（继续聊）；未重新发起免费聊",
-                None,
-            ));
+        let panel = page.evaluate(&card_script(&json!({
+            "jobId":job.job_id.trim_start_matches("yupao:"), "title":norm(&job.title),
+            "company":norm(&job.company), "arm":false
+        }))).await?;
+        if panel["count"] == 1 && panel["text"] == "继续聊" && panel["titled"] == true {
+            return Ok(SendResult::new(SendStatus::Contacted,
+                "只读核验：鱼泡网同一职位显示继续聊，仅确认建联，未确认招呼文字", None));
+        }
+        if let Some(text) = expected.filter(|t| !t.trim().is_empty()) {
+            if let Some(conv) = self.find_existing_conversation(page, job, config).await? {
+                let mut receipt = self.verify_chat(page, job, &conv, text, config).await?;
+                receipt.conversation_id = Some(conv);
+                return Ok(receipt);
+            }
         }
         Ok(SendResult::new(
             SendStatus::Unknown,
-            "鱼泡网详情页未确认已沟通状态；未重新发起免费聊",
+            "鱼泡网没有找到与原职位唯一对应的送达记录，未重新联系",
             None,
         ))
     }
 
     async fn read_conversation(
         &self,
-        _page: &dyn PageHandle,
+        page: &dyn PageHandle,
         job: &Job,
         config: &Config,
     ) -> Result<ConversationData, KuraError> {
@@ -1975,58 +2469,41 @@ impl PlatformAdapter for YupaoAdapter {
             .get("conversationId")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let peer = job
-            .extra
-            .get("imPeer")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| peer_of(conv_id));
+        let peer = peer_of(conv_id);
         if peer.is_empty() {
             return Err(KuraError::NeedsAttention(NO_CONVERSATION.into()));
         }
-        let Some(ref driver) = self.driver else {
-            return Err(KuraError::NeedsAttention(
-                "鱼泡网消息需要在 Kura 桌面端的求职浏览器中读取与回复".into(),
-            ));
+        let mut target = self.open_chat(page, job, conv_id, config, false).await?;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        target["pin"] = json!(nonce);
+        // A fresh page has to hydrate the message list after the chat header.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(7);
+        let snap = loop {
+            let data = page
+                .evaluate(&crate::yupao_im::conversation_script(&target))
+                .await?;
+            if data["ready"] == true {
+                break data;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(KuraError::ConversationChanged(
+                    "鱼泡网聊天记录尚未加载或会话已切换".into(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         };
-        let res = driver
-            .im_read(Platform::Yupao, "read", json!({ "peers": [peer] }))
-            .await?;
-        if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            let reason = res
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("消息通道未就绪");
-            return Err(KuraError::NeedsAttention(format!(
-                "读取鱼泡网消息失败：{reason}"
-            )));
-        }
-        let rows = res
-            .get("conversations")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|c| c.get("peer").and_then(|p| p.as_str()) == Some(&peer))
-            })
-            .and_then(|c| c.get("messages"))
-            .and_then(|v| v.as_array())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        let turns = im_messages(rows);
-        let limit = config.llm.context_messages as usize;
-        let messages: Vec<ChatMessage> = turns
-            .iter()
-            .rev()
-            .take(limit)
-            .rev()
-            .map(|t| ChatMessage {
-                role: t.role.clone(),
-                content: t.content.clone(),
-                supported: t.supported,
-                id: t.id.clone(),
-            })
-            .collect();
-        let can_reply = turns.last().is_some_and(|t| t.role == "user" && t.supported);
+        let mut messages: Vec<ChatMessage> = serde_json::from_value(snap["messages"].clone())
+            .map_err(|_| KuraError::LayoutChanged("鱼泡网消息结构无法核对".into()))?;
+        self.state.lock().await.pinned_reply =
+            Some((job.job_id.clone(), page.id().to_owned(), nonce));
+        let n = messages
+            .len()
+            .saturating_sub(config.llm.context_messages as usize);
+        messages.drain(..n);
+        let can_reply = snap["draft"] == false
+            && messages
+                .last()
+                .is_some_and(|m| m.role == "user" && m.supported);
         let fp = hex::encode(Sha256::digest(
             format!("{}|{}|{}", job.job_id, peer, serde_json::to_string(&messages).unwrap_or_default()).as_bytes(),
         ));
@@ -2049,7 +2526,7 @@ impl PlatformAdapter for YupaoAdapter {
         page: &dyn PageHandle,
         job: &Job,
         text: &str,
-        _config: &Config,
+        config: &Config,
     ) -> Result<SendResult, KuraError> {
         if let Some(ref reason) = self.state.lock().await.halted_reason {
             return Err(KuraError::NeedsAttention(reason.clone()));
@@ -2069,24 +2546,47 @@ impl PlatformAdapter for YupaoAdapter {
         if conv_id.is_empty() {
             return Err(KuraError::ConversationChanged(NO_CONVERSATION.into()));
         }
-        page.goto(&chat_url(conv_id)).await?;
-        self.gate(page, false).await?;
+        let driver = self.driver.as_ref().ok_or_else(|| KuraError::ConversationChanged("无法打开鱼泡独立会话页".into()))?;
+        let pin = self.state.lock().await.pinned_reply.clone();
+        if pin
+            .as_ref()
+            .is_some_and(|(id, p, _)| id != &job.job_id || p != page.id())
+        {
+            return Err(KuraError::ConversationChanged(
+                "鱼泡网当前页面与已读取的会话不一致".into(),
+            ));
+        }
+        let tab = if pin.is_some() {
+            None
+        } else {
+            Some(driver.new_page(Platform::Yupao).await?)
+        };
+        let list_page = page;
+        let page = tab.as_deref().unwrap_or(page);
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let recruiter_name = job.recruiter.split(" · ").next().unwrap_or("").trim();
-        let target = json!({
-            "conversation": conv_id,
-            "names": [recruiter_name],
-            "title": norm(&job.title),
-            "token": token,
-            "text": cleaned,
-        });
-        let _ = identity_script(&target);
+        // Capture sequence numbers belong to a single tab. The chat page must
+        // never advance or consume the search page's receipt cursor.
+        let isolated = YupaoAdapter::new(None);
+        let chat = if pin.is_some() { self } else { &isolated };
+        let mut target = chat.open_chat(page, job, conv_id, config, true).await?;
+        if let Some((_, _, token)) = pin {
+            target["pinned"] = json!(token);
+        }
+        target["text"] = json!(cleaned);
+        target["token"] = json!(token);
+        let before = page.evaluate(&crate::yupao_im::receipt_script(&target)).await?;
+        if before["matching"] != 0 {
+            return Err(KuraError::ConversationChanged("已有同样的文字或无法核对会话，本次未发送".into()));
+        }
         let armed = page.evaluate(&arm_editor_script(&target)).await?;
         let reason = armed.get("reason").and_then(|v| v.as_str()).unwrap_or("");
         if !reason.is_empty() {
             return Err(KuraError::ConversationChanged(format!(
                 "鱼泡网{reason}；未发送"
             )));
+        }
+        if armed["draft"] != "" {
+            return Err(KuraError::ConversationChanged("鱼泡网输入框已有草稿，本次未发送".into()));
         }
         let mut typed = String::new();
         for ch in cleaned.chars() {
@@ -2111,20 +2611,31 @@ impl PlatformAdapter for YupaoAdapter {
             crate::click_selector(page, &format!("[data-kura-yupao-send=\"{token}\"]"))
                 .await?;
         } else {
-            page.press_key("Enter", &[]).await?;
+            return Err(KuraError::ConversationChanged("鱼泡网发送按钮不唯一，未提交".into()));
         }
-        let left = page
-            .evaluate(&editor_text_script())
-            .await?
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        let _ = im_norm(&left);
-        Ok(SendResult::new(
-            SendStatus::Unknown,
-            "已提交鱼泡网消息，请在网页或腾讯云 IM 确认送达；不会自动重发",
-            None,
-        ))
+        target["pinned"] = Value::Null;
+        self.state.lock().await.pinned_reply = None;
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds.min(10) as u64);
+        while tokio::time::Instant::now() < deadline {
+            chat.gate(page,false).await?;
+            if page.evaluate(&editor_text_script()).await? == "" {
+                let state = page.evaluate(&crate::yupao_im::receipt_script(&target)).await?;
+                if state["matching"] == 1 {
+                    let result = chat.verify_chat(page,job,conv_id,&cleaned,config).await?;
+                    if result.status.is_success() {
+                        if let Some(tab) = &tab {
+                            let _ = tab.close().await;
+                            let _ = list_page.show().await;
+                        }
+                    }
+                    return Ok(result);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        Ok(SendResult::new(SendStatus::Unknown,
+            "已提交鱼泡网消息，未取得送达回执，不会自动重发", None))
     }
 
     async fn inbox_scan(
@@ -2185,9 +2696,31 @@ impl PlatformAdapter for YupaoAdapter {
     }
 
     async fn cleanup(&self, page: &dyn PageHandle) -> Result<(), KuraError> {
-        let _ = page.evaluate(CLOSE_DRAWER_SCRIPT).await;
-        let _ = select_card_script(&json!({ "jobId": "", "token": "" }));
-        Ok(())
+        let found = page.evaluate(CLOSE_DRAWER_SCRIPT).await?;
+        if found["found"] != true {
+            return Ok(());
+        }
+        let token = found["token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                let reason = if found["draft"] == true {
+                    "鱼泡聊天窗口仍有草稿或多个输入框，请本人核对"
+                } else {
+                    "未能定位唯一的鱼泡聊天关闭按钮，请在网页视口检查"
+                };
+                KuraError::NeedsAttention(reason.into())
+            })?;
+        crate::click_selector(page, &format!("[data-kura-yupao-close=\"{token}\"]")).await?;
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            if page.evaluate(CLOSE_DRAWER_SCRIPT).await?["found"] == false {
+                return Ok(());
+            }
+        }
+        Err(KuraError::NeedsAttention(
+            "鱼泡聊天抽屉未能关闭，已暂停后续职位".into(),
+        ))
     }
 }
 

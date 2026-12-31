@@ -259,9 +259,13 @@ const titled = (texts, title) => !title || texts.some(t => t.includes(title)
   || (title.length >= 6 && t.includes(title.slice(0, 6))));
 const shownAs = x => {
   const id = conversation();
-  if (id && id !== x.conversation) return '页面打开的不是目标会话';
+  if (!id || id !== x.conversation) return '页面打开的不是目标会话';
   const found = editors();
   if (found.length !== 1) return '聊天页没有唯一的输入框';
+  if (x.pinned) {
+    const b = found[0][Symbol.for('kura.yupao.history')];
+    if (!b || b.token !== x.pinned || !b.valid()) return '聊天内容已变化';
+  }
   const texts = header(found[0]);
   if (!named(texts, x.names)) return '聊天头部没有显示目标招聘方';
   if (!titled(texts, x.title)) return '聊天头部的职位与目标职位不一致';
@@ -281,7 +285,7 @@ pub fn identity_script(target: &Value) -> String {
 
 pub fn arm_editor_script(target: &Value) -> String {
     format!(
-        "(() => {{\n{}\nconst x = {}, reason = shownAs(x);\nif (reason) return {{reason, draft: null}};\nconst e = editors()[0];\ne[Symbol.for('deliverdesk.actionGuard')] = () => e.isConnected && editors().length === 1 && editors()[0] === e && !shownAs(x);\ne[Symbol.for('deliverdesk.inputText')] = () => editorText(e);\nObject.defineProperty(e, Symbol.for('deliverdesk.inputTarget'), {{value: x.token, configurable: true}});\ne.setAttribute('data-kura-yupao-editor', x.token);\nreturn {{reason: '', draft: editorText(e)}};\n}})()",
+        "(() => {{\n{}\nconst x = {}, reason = shownAs(x);\nif (reason) return {{reason, draft: null}};\nconst e = editors()[0];\ne[Symbol.for('deliverdesk.actionGuard')] = () => e.isConnected && editors().length === 1 && editors()[0] === e && !shownAs(x);\ne[Symbol.for('deliverdesk.inputText')] = () => editorText(e);\nObject.defineProperty(e, Symbol.for('deliverdesk.inputTarget'), {{value: x.token, configurable: true}});\ne.setAttribute('data-kura-yupao-editor', x.token); e.focus();\nreturn {{reason: '', draft: editorText(e)}};\n}})()",
         dom_prelude(),
         serde_json::to_string(target).expect("target JSON")
     )
@@ -293,6 +297,50 @@ pub fn arm_send_script(target: &Value) -> String {
         dom_prelude(),
         serde_json::to_string(target).expect("target JSON")
     )
+}
+
+pub fn conversation_script(target: &Value) -> String {
+    let script = r#"
+if (shownAs(x)) return {ready:false};
+const editor=editors()[0], box=pane(editor);
+const lists=[...box.querySelectorAll('.chat-record-body')].filter(visible);
+if(lists.length!==1)return {ready:false};
+const rows=[...lists[0].querySelectorAll('.msg-wrap .msg-inner')].filter(visible).slice(-50);
+const messages=rows.map(n=>{
+  const texts=[...n.querySelectorAll('.message-section .message-text')].filter(visible);
+  const self=n.classList.contains('msg-self'), them=!!n.querySelector('.message-left') && !self;
+  const body=texts.length===1?texts[0].innerText.trim():'';
+  const ok=(self||them)&&!!body&&body.length<4000&&!texts[0].querySelector('img,a,button,video');
+  return {role:self?'assistant':'user',supported:ok,content:ok?body:'[非文字消息]',id:''};
+});
+const snapshot = () => JSON.stringify([...lists[0].querySelectorAll('.msg-wrap .msg-inner')].filter(visible).slice(-50)
+  .map(n => [n.classList.contains('msg-self'), n.querySelector('.message-text')?.innerText || '']));
+const stamp = snapshot();
+editor[Symbol.for('kura.yupao.history')] = {
+  token:x.pin, valid:()=>lists[0].isConnected && box.contains(lists[0]) && snapshot()===stamp
+};
+return {ready:messages.length>0,messages,draft:!!editorText(editor)};
+"#;
+    format!(
+        "(() => {{\n{}\nconst x={target};\n{script}\n}})()",
+        dom_prelude()
+    )
+}
+
+pub fn receipt_script(target: &Value) -> String {
+    let body = r#"
+const reason = shownAs(x);
+if (reason || !x.text) return {reason};
+const box = pane(editors()[0]);
+const matches = [...box.querySelectorAll('.chat-record-body .msg-inner.msg-self')].filter(n => {
+  const texts = [...n.querySelectorAll('.message-section .message-text')].filter(visible);
+  return visible(n) && texts.length===1 && norm(texts[0].innerText)===norm(x.text);
+});
+const saved = matches.length === 1 && [...matches[0].querySelectorAll('.message-section [class*="status-"]')].some(t =>
+  visible(t) && !t.children.length && /^(送达|已送达|已读|发送成功)$/.test(norm(t.innerText)));
+return {matching:matches.length,saved};
+"#;
+    format!("(() => {{\n{}\nconst x={target};\n{body}\n}})()", dom_prelude())
 }
 
 pub fn editor_text_script() -> String {

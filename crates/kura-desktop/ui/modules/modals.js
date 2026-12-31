@@ -82,9 +82,9 @@ export function isAiDirty(store) {
 }
 
 export function renderSettingsStatusMarkup(store) {
+  if (isAiDirty(store)) return `<span class="save-flash dirty"><i class="dirty-dot" aria-hidden="true"></i>未保存更改</span>`;
   if (store.settingsSaveFlash === "auto") return `<span class="save-flash ok">${icon("check", 12)} 已自动保存</span>`;
   if (store.settingsSaveFlash === "saved") return `<span class="save-flash ok">${icon("check", 12)} 已保存更改</span>`;
-  if (isAiDirty(store)) return `<span class="save-flash dirty"><i class="dirty-dot" aria-hidden="true"></i>未保存更改</span>`;
   return "";
 }
 
@@ -118,7 +118,7 @@ export function renderSettingsPage(store) {
           </div>
           <div class="preset-header-actions">
             <span class="settings-status-slot" data-settings-status>${renderSettingsStatusMarkup(store)}</span>
-            <button type="button" class="btn-save-ink ${dirty ? "is-dirty" : ""}" data-save-all-settings ${dirty ? "" : "disabled"}>保存更改</button>
+            <button type="button" class="btn-save-ink ${dirty ? "is-dirty" : ""}" data-save-all-settings ${dirty && !store.llmSaving && !store.llmTesting ? "" : "disabled"}>保存更改</button>
           </div>
         </div>
       </header>
@@ -166,7 +166,7 @@ export function renderSettingsPage(store) {
                         : `<div class="model-empty">暂无列表，可先点击拉取并测试</div>`}
                     </div>` : ""}
                 </div>
-                <button type="button" class="btn-outline-sm" data-llm-test ${store.llmTesting ? "disabled" : ""}>
+                <button type="button" class="btn-outline-sm" data-llm-test ${store.llmTesting || store.llmSaving ? "disabled" : ""}>
                   ${icon("reload", 13, store.llmTesting ? "spin" : "")}<span>${store.llmTesting ? "测试中…" : "拉取并测试"}</span>
                 </button>
               </div>
@@ -227,7 +227,7 @@ export function renderSettingsPage(store) {
         <section class="split-section split-section--last">
           <div class="split-meta">
             <h2>外观与便携存储</h2>
-            <p>所有配置与会话均保存在程序同级目录，不写入系统盘。</p>
+            <p>下方为实际数据目录。配置、登录会话和历史记录只供本人使用，请勿随安装包分享。</p>
           </div>
           <div class="split-body split-body--rows">
             <div class="compact-row">
@@ -249,7 +249,7 @@ export function renderSettingsPage(store) {
               </div>
             </div>
             <div class="storage-block">
-              <div class="path-line"><code data-tip-when="overflow">${esc(store.dataDir || "./data")}</code><span class="portable-pill">便携模式</span></div>
+              <div class="path-line"><code data-mask data-tip-when="overflow">${esc(store.dataDir || "./data")}</code><span class="portable-pill">${store.customDataDir ? "自定义目录" : "便携模式"}</span></div>
               <div class="storage-actions">
                 ${STORAGE_BUTTONS.map(([attr, ico, label]) => `<button type="button" class="btn-outline-sm" data-${attr}>${icon(ico, 13)} ${label}</button>`).join("")}
               </div>
@@ -274,16 +274,16 @@ export function renderAddAccountModal(store) {
         <span>选择招聘平台</span>
         <div class="platform-pick-grid">
           ${PLATFORMS.map((p) => `
-            <button type="button" class="pp-card ${p.id === chosen ? "selected" : ""}" data-pick-add-platform="${p.id}">
+            <button type="button" class="pp-card ${p.id === chosen ? "selected" : ""}" data-pick-add-platform="${p.id}" ${store.creatingAccount ? "disabled" : ""}>
               <img src="${p.icon}" alt="" width="20" height="20"><span>${esc(p.name)}</span>
             </button>`).join("")}
         </div>
       </div>
-      <label class="field"><span>账号别名</span><input data-add-alias placeholder="例如：${esc(pm.name)} · 上海产品号"></label>
-      <label class="field"><span>备注（可选，支持隐私遮罩）</span><input data-add-note placeholder="例如：手机号尾号 / 邮箱 / 投递方向"></label>`,
+      <label class="field"><span>账号别名（可选）</span><input data-add-alias maxlength="64" value="${esc(store.addAccountAlias || "")}" placeholder="留空自动使用${esc(pm.name)}和序号" ${store.creatingAccount ? "disabled" : ""}></label>
+      <label class="field"><span>备注（可选，支持隐私遮罩）</span><input data-add-note maxlength="200" value="${esc(store.addAccountNote || "")}" placeholder="例如：求职方向" ${store.creatingAccount ? "disabled" : ""}></label>`,
     foot: `
-      <button type="button" class="btn sm" data-modal-close="addAccount">取消</button>
-      <button type="button" class="btn sm primary" data-confirm-add-account>${icon("plus", 13)} 创建账号</button>`,
+      <button type="button" class="btn sm" data-modal-close="addAccount" ${store.creatingAccount ? "disabled" : ""}>取消</button>
+      <button type="button" class="btn sm primary" data-confirm-add-account ${store.creatingAccount ? "disabled" : ""}>${icon("plus", 13)} ${store.creatingAccount ? "创建中…" : "创建账号"}</button>`,
   });
 }
 
@@ -301,6 +301,28 @@ export function renderRemoveAccountModal(store) {
   });
 }
 
+export function renderScheduleConfirmModal(store) {
+  const entry = store.scheduleConfirm;
+  const card = entry && store.accounts.get(entry.id);
+  if (!card) return "";
+  const pm = PLATFORM_MAP[card.platform];
+  const mode = card.platform === "yupao" ? "仅发起免费聊，不发送文字或附件" :
+    card.platform === "job58" ? "仅投递在线简历，不发送微聊" :
+    card.platform === "job51" ? (card.postGreeting ? "投递在线简历并尝试平台招呼" : "投递在线简历") :
+    (card.platform === "zhaopin" ? "投递在线简历并发送" : "发起沟通并发送") +
+    (card.deliveryMode === "ai" ? (card.aiQuestionOnly ? "AI 岗位提问" : "AI 招呼") : card.deliveryMode === "custom" ? "模板招呼" : "平台招呼");
+  return renderModalShell({
+    name: "scheduleConfirm", titleId: "schedule-title", title: "开启每日自动投递排程？",
+    subtitle: "开启后会真实联系招聘方。若现在处于时间段内，可能立即投递。退出软件后排程停止。",
+    body: `<p><strong data-mask>${esc(card.alias)}</strong> · ${esc(pm.name)} · ${esc(card.city)} · ${esc(card.keywords.join("、"))}</p>
+      <p>${esc(mode)}。每段按下表的尝试次数执行，${card.dailyLimit ? `每日最多 ${card.dailyLimit} 次，今天已尝试 ${card.attemptsToday} 次` : "未设每日上限"}。</p>
+      <ul class="confirm-acct-list">${entry.batches.map(b => `<li>${esc(b.start)} – ${esc(b.end)} · 最多尝试 ${esc(b.quantity)} 次 · 随后休息 ${esc(b.rest_minutes)} 分钟</li>`).join("")}</ul>
+      <p>按电脑本地时间执行。错过时段不补投，已登记的批次不会因暂停或重新开启而重投。</p>`,
+    foot: `<button type="button" class="btn sm" data-modal-close="scheduleConfirm">取消</button>
+      <button type="button" class="btn sm primary" data-confirm-schedule>确认开启每日投递</button>`,
+  });
+}
+
 export function renderSendConfirmModal(store) {
   const sc = store.sendConfirm;
   if (!sc?.accountIds?.length) return "";
@@ -308,18 +330,27 @@ export function renderSendConfirmModal(store) {
   return renderModalShell({
     name: "sendConfirm",
     titleId: "sc-title",
-    title: `确认启动 ${cards.length} 个账号投递`,
-    subtitle: "任务将在独立后台 WebView2 中并行执行，可随时暂停、停止或打开实时视口预览。",
+    title: `启动 ${cards.length} 个账号的任务`,
+    subtitle: "自动投递会向真实招聘方提交在线简历或发起沟通。只预览会自动搜索并筛选，不投递、不发送招呼。",
     body: `
       <ul class="confirm-acct-list">
         ${cards.map((c) => {
           const pm = PLATFORM_MAP[c.platform] || PLATFORM_MAP.boss;
-          return `<li><img src="${pm.icon}" alt="" width="16" height="16"><strong data-mask>${esc(c.alias)}</strong><span class="muted">目标 ${c.target || 20} 次</span></li>`;
+          const greeting = c.deliveryMode === "ai" ? (c.aiQuestionOnly ? "AI 岗位提问" : "AI 招呼") : c.deliveryMode === "custom" ? "模板招呼" : "平台招呼";
+          const how = ["job51", "job58"].includes(c.platform) ? (c.postGreeting ? "在线简历并尝试招呼" : "在线简历")
+            : c.platform === "zhaopin" ? "在线简历和" + greeting
+            : c.platform === "yupao" ? "免费聊" + (c.deliveryMode === "platform" ? "" : "和" + greeting)
+            : greeting;
+          const daily = c.dailyLimit ? `，今日已尝试 ${c.attemptsToday}/${c.dailyLimit}` : "";
+          return `<li><img src="${pm.icon}" alt="" width="16" height="16"><div><strong data-mask>${esc(c.alias)}</strong>
+            <div class="muted">${esc(c.city)} · ${esc((c.keywords || []).join("、"))}${c.resumeMatch ? " · 简历匹配" : ""}</div>
+            <div class="muted">${how}${c.attachResume ? "，另发附件简历" : ""} · 最多尝试 ${c.maxSends || c.target} 次${daily}</div></div></li>`;
         }).join("")}
       </ul>`,
     foot: `
       <button type="button" class="btn sm" data-modal-close="sendConfirm">取消</button>
-      <button type="button" class="btn sm primary" data-confirm-start-send>${icon("play", 13)} 确认并行启动</button>`,
+      <button type="button" class="btn sm" data-confirm-preview>${icon("search", 13)} 只预览匹配</button>
+      <button type="button" class="btn sm primary" data-confirm-start-send>${icon("play", 13)} 确认自动投递</button>`,
   });
 }
 

@@ -61,6 +61,35 @@ function cleanUniqueList(items) {
   return out;
 }
 
+function suggestionFields(raw) {
+  const fields = {};
+  for (const key of ["target_roles", "match_terms"]) {
+    const terms = cleanUniqueList(Array.isArray(raw?.[key]) ? raw[key] : []);
+    if (terms.length) fields[key] = terms;
+  }
+  return fields;
+}
+
+// Recommendations are a draft until the user picks a direction and saves it.
+// Never turn resume sentences into implicit searches or broaden to other roles.
+export function resumeDirections(doc) {
+  const fold = s => String(s || "").normalize("NFKC").replace(/[\s\u200b-\u200d\ufeff]/g, "").toLowerCase();
+  const source = fold(doc?.text);
+  if (!source || !doc?.profile) return [];
+  const valid = s => /^[\p{L}\p{N} #+.\-]{2,20}$/u.test(s) &&
+    (s.match(/\d/g) || []).length <= 2 && !/姓名|手机|微信|公司|邮箱|地址|电话|先生|女士|指令/.test(s) &&
+    source.includes(fold(s));
+  const fields = suggestionFields(doc.profile);
+  const terms = (fields.match_terms || []).filter(valid).slice(0, 8);
+  return (fields.target_roles || []).filter(valid).slice(0, 3).map(role => {
+    // A short role name already present in the title is useful on boards
+    // whose search box treats a longer phrase as an exact string.
+    const suffix = role.match(/(?:带货主播|直播主持人|产品经理|平面设计师|交互设计师|前端开发|后端开发|测试工程师|数据分析师|销售顾问|运营专员|会计助理)$/u)?.[0];
+    const keywords = [...new Set([role, suffix].filter(Boolean))];
+    return { role, keywords, terms: [...new Set([...keywords, ...terms])] };
+  });
+}
+
 export function normalizeProfileDraft(raw) {
   if (!raw || typeof raw !== "object") {
     return { summary: "", skills: [], experiences: [], strengths: [] };
@@ -71,6 +100,7 @@ export function normalizeProfileDraft(raw) {
     skills: cleanUniqueList(toList(raw.skills)),
     experiences: cleanUniqueList(toList(raw.experiences)),
     strengths: cleanUniqueList(toList(raw.strengths)),
+    ...suggestionFields(raw),
   };
 }
 
@@ -147,6 +177,7 @@ export function serializeProfileForBackend(profile) {
     skills: cleanUniqueList(profile.skills),
     experiences: cleanUniqueList(profile.experiences),
     strengths: cleanUniqueList(profile.strengths),
+    ...suggestionFields(profile),
   };
 }
 
@@ -154,6 +185,7 @@ export function validateResumeSavePayload(draft, doc) {
   const textChanged = draft.text !== (doc?.text || "");
   const trimmedText = String(draft.text || "").trim();
   const payload = { action: "saveAll" };
+  if (doc?.revision) payload.revision = doc.revision;
   if (textChanged || !doc) {
     if (!trimmedText) return { ok: false, error: "简历正文不能为空，请先拖入文件或粘贴正文" };
     payload.text = draft.text;
@@ -170,7 +202,14 @@ export function validateResumeSavePayload(draft, doc) {
           return { ok: false, error: `单条内容不能超过 ${MAX_PROFILE_ITEM_CHARS} 字` };
         }
       }
-      payload.profile = serialized;
+      const previous = doc?.profile && serializeProfileForBackend(normalizeProfileDraft(doc.profile));
+      if (!textChanged || JSON.stringify(serialized) !== JSON.stringify(previous)) {
+        if (textChanged) {
+          delete serialized.target_roles;
+          delete serialized.match_terms;
+        }
+        payload.profile = serialized;
+      }
     }
   }
   return { ok: true, payload };

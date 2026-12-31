@@ -40,7 +40,7 @@ pub const JOB51_MESSAGE: &str = "[前程无忧在线简历投递；网页端不�
 pub const JOB51_NO_CHAT: &str = "该前程无忧职位不支持在线沟通";
 pub const JOB58_MESSAGE: &str = "[58同城简历投递；不发送招呼]";
 pub const JOB58_GREETING: &str = "[58同城简历投递；投递成功后经微聊打招呼]";
-pub const YUPAO_MESSAGE: &str = "[鱼泡网免费聊；招呼由网站自动发送]";
+pub const YUPAO_MESSAGE: &str = "[鱼泡网免费聊；默认招呼以平台回执为准]";
 pub const ZHAOPIN_PLATFORM_MESSAGE: &str = "[智联在线简历投递；网站同时发送平台招呼]";
 pub const PLATFORM_DEFAULT_MESSAGE: &str = "[仅发起平台沟通；不发送配置模板]";
 
@@ -253,7 +253,7 @@ impl Runner {
             (None, None)
         };
 
-        let backend = Arc::new(StorageBackend::new(store.clone()));
+        let backend = Arc::new(StorageBackend::with_events(store.clone(), events.clone()));
         let control = Controller::new(
             backend,
             run_id.clone(),
@@ -404,11 +404,13 @@ impl Runner {
     }
 
     fn assert_approved_identity(&self, job: &Job, selected_id: &str) -> Result<(), KuraError> {
+        if job.job_id != selected_id || job.platform != self.config.platform {
+            return Err(KuraError::NeedsAttention(
+                "职位详情与搜索结果的编号或平台不一致，已停止任务，未投递该职位".into(),
+            ));
+        }
         if let Some(allowed) = &self.allowed_job_ids {
-            if job.job_id != selected_id
-                || !allowed.contains(&job.job_id)
-                || job.platform != self.config.platform
-            {
+            if !allowed.contains(&job.job_id) {
                 return Err(KuraError::NeedsAttention(
                     "详情职位编号或平台与批准目标不一致，未投递其他职位".into(),
                 ));
@@ -742,7 +744,15 @@ impl Runner {
                     .get("id")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                if job.platform == Platform::Zhaopin {
+                if self.config.message.ai_question_only {
+                    let checked = kura_ai::greeting::job_question(
+                        &job.description,
+                        evidence.as_ref().unwrap_or(&Value::Null),
+                    )?;
+                    if checked != msg {
+                        return Err(KuraError::Ai("岗位提问缓存与职位依据不一致".into()));
+                    }
+                } else if job.platform == Platform::Zhaopin {
                     validate_zhaopin_greeting(&msg)?;
                     validate_greeting_evidence(
                         &msg,
@@ -754,14 +764,22 @@ impl Runner {
                 }
                 return Ok((msg, None, evidence, reused_id));
             }
-            let payload = json!({
-                "job": job,
-                "resume": {
-                    "text": resume.text,
-                    "profile": profile,
-                },
-                "instructions": self.config.message.instructions,
-            });
+            let payload = if self.config.message.ai_question_only {
+                json!({
+                    "job":{"title":job.title,"description":job.description},
+                    "instructions": self.config.message.instructions,
+                    "question_only": true
+                })
+            } else {
+                json!({
+                    "job": job,
+                    "resume": {
+                        "text": resume.text,
+                        "profile": profile,
+                    },
+                    "instructions": self.config.message.instructions,
+                })
+            };
             let req_id = Uuid::new_v4().simple().to_string();
             let raw = controlled_request(
                 llm.generate_greeting(&self.config.llm, payload, &req_id),
@@ -777,7 +795,15 @@ impl Runner {
                 .ok_or_else(|| KuraError::Ai("模型未返回有效的完整招呼".into()))?
                 .to_string();
             let evidence = raw.get("evidence").cloned();
-            if job.platform == Platform::Zhaopin {
+            if self.config.message.ai_question_only {
+                let checked = kura_ai::greeting::job_question(
+                    &job.description,
+                    evidence.as_ref().unwrap_or(&Value::Null),
+                )?;
+                if checked != msg {
+                    return Err(KuraError::Ai("岗位提问与职位依据不一致".into()));
+                }
+            } else if job.platform == Platform::Zhaopin {
                 validate_zhaopin_greeting(&msg)?;
                 validate_greeting_evidence(
                     &msg,
@@ -897,10 +923,15 @@ impl Runner {
         if self.known_ids.insert(initial_job.job_id.clone()) {
             self.new_scans += 1;
         }
-        let _ = self.store.upsert_job(&initial_job);
-        let _ = self.store.track_job(&self.run_id, &initial_job, false, false);
-
-        if let Ok(Some(blocked)) = self.store.blocked(&initial_job.job_id) {
+        let blocked = self.store.blocked(&initial_job.job_id)?;
+        // A later listing is often incomplete. Keep the original posting,
+        // recruiter and receipt identity unchanged when skipping a repeat.
+        if blocked.is_none() {
+            self.store.upsert_job(&initial_job)?;
+        }
+        self.store
+            .track_job(&self.run_id, &initial_job, false, false)?;
+        if let Some(blocked) = blocked {
             self.skip(
                 &initial_job,
                 &format!("历史状态 {blocked}，防止重复沟通"),
@@ -950,10 +981,30 @@ impl Runner {
 
         self.control.delay(self.config.run.action_delay).await?;
         self.phase = "detail";
-        let job = adapter.inspect_job(page, &initial_job, &self.config).await?;
+        let job = match controlled_request(
+            adapter.inspect_job(page, &initial_job, &self.config),
+            &self.control,
+        )
+        .await
+        {
+            Ok(job) => job,
+            Err(KuraError::ContactNotStarted(note))
+                if matches!(initial_job.platform, Platform::Liepin | Platform::Yupao)
+                    && self.allowed_job_ids.is_none() =>
+            {
+                self.skip(
+                    &initial_job,
+                    &note,
+                    SkipCode::Other,
+                    json!({"stage":"detail"}),
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         self.assert_approved_identity(&job, &selected_id)?;
-        let _ = self.store.upsert_job(&job);
-        let _ = self.store.track_job(&self.run_id, &job, false, false);
+        self.store.upsert_job(&job)?;
+        self.store.track_job(&self.run_id, &job, false, false)?;
 
         if job.contacted {
             let _ = self.store.mark_contacted(&job, &self.run_id);
@@ -976,6 +1027,10 @@ impl Runner {
         }
 
         self.phase = "review";
+        if !self.config.match_config.resume_any.is_empty() {
+            let terms = kura_ai::matching::matched_resume_terms(&job, &self.config.match_config);
+            self.log("resume_match",format!("简历与岗位共同命中 {} 个筛选词",terms.len()),Some(&job),"INFO");
+        }
         if !self.review(&job).await? {
             return Ok(());
         }
@@ -1053,9 +1108,12 @@ impl Runner {
 
         self.phase = "preflight";
         self.assert_approved_identity(&job, &selected_id)?;
-        match adapter.preflight(page, &job, &self.config).await {
+        match controlled_request(adapter.preflight(page, &job, &self.config), &self.control).await {
             Ok(()) => {}
-            Err(KuraError::ContactNotStarted(msg)) if msg.contains("免费聊") => {
+            Err(KuraError::ContactNotStarted(msg))
+                if msg.contains("免费聊")
+                    || (job.platform == Platform::Job58 && !msg.contains("已申请")) =>
+            {
                 self.skip(
                     &job,
                     &clean_error_text(&msg),
@@ -1088,7 +1146,7 @@ impl Runner {
             self.assert_approved_identity(&job, &selected_id)?;
         }
 
-        let expected_msg = if matches!(self.config.platform, Platform::Zhaopin | Platform::Liepin)
+        let expected_msg = if matches!(self.config.platform, Platform::Zhaopin | Platform::Liepin | Platform::Boss | Platform::Yupao)
             && self.config.message.mode != MessageMode::Platform
         {
             Some(message.as_str())
@@ -1157,13 +1215,20 @@ impl Runner {
         drop(_finish_guard);
         let result = match send_result {
             Ok(res) => {
-                let _ = self.store.settle_delivery(
+                self.store.settle_delivery(
                     &job.job_id,
                     res.status.as_str(),
                     &res.note,
                     res.message.as_deref(),
-                );
+                ).map_err(|_| KuraError::NeedsAttention(
+                    "已尝试投递但回执保存失败，请先核对网站和本地记录".into(),
+                ))?;
                 self.reserved_job = None;
+                if let Some(id) = res.conversation_id.as_ref().filter(|_| job.platform == Platform::Yupao) {
+                    let mut linked = job.clone();
+                    linked.extra.insert("conversationId".into(), json!(id));
+                    self.store.upsert_job(&linked)?;
+                }
                 res
             }
             Err(err @ KuraError::WindowEnded(_)) => {
@@ -1231,14 +1296,38 @@ impl Runner {
                             .await?;
                         }
                         Platform::Yupao => {
-                            self.post_yupao_resume(adapter, page, &job, &result.note)
-                                .await?;
+                            if self.config.message.yupao_send_resume {
+                                self.post_yupao_resume(adapter, page, &job, &result).await?;
+                            }
+                            if !self.limit_reached() {
+                                adapter.cleanup(page).await?;
+                            }
                         }
                         _ => {}
                     }
                 }
             }
+            SendStatus::Contacted
+                if job.platform == Platform::Yupao
+                    && self.config.message.mode == MessageMode::Platform
+                    && result.conversation_id.is_some()
+                    && self.config.message.yupao_send_resume =>
+            {
+                self.post_yupao_resume(adapter, page, &job, &result).await?;
+                self.counts.sent += 1;
+                self.store.track_job(&self.run_id, &job, true, true)?;
+                self.consecutive_errors = 0;
+                if !self.limit_reached() {
+                    adapter.cleanup(page).await?;
+                }
+            }
             SendStatus::Contacted => {
+                if job.platform == Platform::Yupao
+                    && result.conversation_id.is_some()
+                    && !self.limit_reached()
+                {
+                    adapter.cleanup(page).await?;
+                }
                 self.skip(
                     &job,
                     &result.note,
@@ -1289,14 +1378,15 @@ impl Runner {
             );
             return Ok(());
         }
+        self.control.checkpoint().await?;
         self.phase = "greeting";
-        let _ = self.store.settle_delivery(
+        self.store.settle_delivery(
             &job.job_id,
             "sent",
             &format!("{delivered}；前程无忧招呼发送中，未确认前不会重发"),
             None,
-        );
-        let res = match adapter.send_custom(page, job, "", &self.config).await {
+        )?;
+        let res = match adapter.post_delivery(page, job, &self.config).await {
             Ok(r) => r,
             Err(err) if err.is_stop() => {
                 let _ = self.store.settle_delivery(
@@ -1371,13 +1461,14 @@ impl Runner {
             );
             return Ok(());
         }
+        self.control.checkpoint().await?;
         self.phase = "greeting";
-        let _ = self.store.settle_delivery(
+        self.store.settle_delivery(
             &job.job_id,
             "sent",
             &format!("{delivered}；58同城微聊招呼发送中，未确认前不会重发"),
             None,
-        );
+        )?;
         let res = match adapter.send_custom(page, job, text, &self.config).await {
             Ok(r) => r,
             Err(err) if err.is_stop() || matches!(err, KuraError::NeedsAttention(_)) => {
@@ -1463,65 +1554,73 @@ impl Runner {
         adapter: &dyn PlatformAdapter,
         page: &dyn PageHandle,
         job: &Job,
-        chatted: &str,
+        chat: &SendResult,
     ) -> Result<(), KuraError> {
         if !self.config.message.yupao_send_resume {
             return Ok(());
         }
+        let Some(id) = chat.conversation_id.as_deref().filter(|s| !s.is_empty()) else {
+            return Err(KuraError::NeedsAttention(
+                "未确认鱼泡新建会话，附件未发送".into(),
+            ));
+        };
+        self.control.checkpoint().await?;
+        let mut linked = job.clone();
+        linked.extra.insert("conversationId".into(), json!(id));
+        let primary = chat.status.as_str();
+        let chatted = &chat.note;
         self.phase = "resume";
-        let _ = self.store.settle_delivery(
+        self.store.settle_delivery(
             &job.job_id,
-            "sent",
-            &format!("{chatted}；发送简历中，未确认前不会重发"),
+            primary,
+            &format!("{chatted}；正在提交附件，未确认前不会重发"),
             None,
-        );
-        let res = match adapter
-            .send_custom(page, job, "__KURA_SEND_RESUME__", &self.config)
-            .await
-        {
-            Ok(r) => r,
-            Err(err) if err.is_stop() || matches!(err, KuraError::NeedsAttention(_)) => {
-                let prefix = if err.is_not_dispatched() {
-                    "；未发送简历："
-                } else {
-                    "；发送简历结果未确认，不会自动重发："
-                };
-                let _ = self.store.settle_delivery(
-                    &job.job_id,
-                    "sent",
-                    &format!("{chatted}{prefix}{}", clean_error_text(&err.to_string())),
-                    None,
-                );
-                return Err(err);
-            }
-            Err(err @ KuraError::ContactNotStarted(_)) => {
-                SendResult::new(SendStatus::NotSent, clean_error_text(&err.to_string()), None)
-            }
-            Err(err) => SendResult::new(
+        )?;
+        let result = adapter.post_delivery(page, &linked, &self.config).await;
+        let (status, note) = match &result {
+            Ok(r) => (r.status, r.note.clone()),
+            Err(err) if err.is_not_dispatched() => (SendStatus::NotSent, err.clean_message()),
+            Err(err) => (
                 SendStatus::Unknown,
-                format!(
-                    "发送简历结果未确认：{}；不会自动重发",
-                    clean_error_text(&err.to_string())
-                ),
-                None,
+                format!("附件结果未确认，不会自动重发。{}", err.clean_message()),
             ),
         };
-        let _ = self.store.settle_delivery(
+        // Do not turn a successful textual greeting into a failed delivery
+        // if only the optional attachment was blocked. Likewise a contact
+        // alone never counts as a sent resume.
+        let saved = if status.is_success() && chat.status == SendStatus::Contacted {
+            SendStatus::ResumeSent.as_str()
+        } else {
+            primary
+        };
+        self.store.settle_delivery(
             &job.job_id,
-            "sent",
-            &format!("{chatted}；发送简历：{}", res.note),
+            saved,
+            &format!("{chatted}；附件简历：{note}"),
             None,
-        );
+        )?;
         self.log(
-            &format!("resume_{}", res.status.as_str()),
-            res.note,
+            &format!("resume_{}", status.as_str()),
+            note.as_str(),
             Some(job),
-            if matches!(res.status, SendStatus::Sent | SendStatus::Contacted) {
+            if status.is_success() {
                 "INFO"
             } else {
                 "WARNING"
             },
         );
+        if let Err(err) = result {
+            if err.is_stop() {
+                return Err(err);
+            }
+        }
+        if !status.is_success() {
+            self.counts.errors += 1;
+            self.update_run();
+            return Err(KuraError::NeedsAttention(format!(
+                "鱼泡附件未确认，已保留原沟通结果并停止本批。{note}"
+            )));
+        }
         Ok(())
     }
 
@@ -1572,6 +1671,11 @@ impl Runner {
             }),
         );
 
+        if pending {
+            return Err(KuraError::NeedsAttention(
+                "投递回执不明确，已暂停后续投递，请先在网站核对该职位".into(),
+            ));
+        }
         let rebuild = self.consecutive_errors >= self.config.run.max_errors;
         if rebuild {
             self.log(
@@ -1925,7 +2029,17 @@ impl Runner {
                 None,
                 "INFO",
             );
-            adapter.search(page, &self.config, &keyword).await?;
+            // Only wrap reversible browsing. Never drop an in-flight
+            // submission in response to a pause or stop request.
+            controlled_request(adapter.search(page, &self.config, &keyword), &self.control).await?;
+
+            // Capture the verified result list before inspecting any saved job.
+            // Opening a pending detail can navigate the only tab away from search.
+            let mut jobs = controlled_request(
+                adapter.iter_jobs(page, &self.config, &keyword),
+                &self.control,
+            )
+            .await?;
 
             // Process resumed pending candidates belonging to this keyword first.
             let kw_pending: Vec<Job> = pending
@@ -1945,29 +2059,66 @@ impl Runner {
                 if self.limit_reached() {
                     return Ok(());
                 }
-                seen.insert(job.job_id.clone());
-                self.run_single_isolated(adapter, page, job).await?;
+                if seen.insert(job.job_id.clone()) {
+                    self.run_single_isolated(adapter, page, job).await?;
+                }
             }
 
-            let jobs = adapter.iter_jobs(page, &self.config, &keyword).await?;
-            for mut job in jobs {
+            let mut page_signatures = HashSet::new();
+            let mut turns = 0u64;
+            loop {
+                let mut ids = jobs.iter().map(|j| j.job_id.clone()).collect::<Vec<_>>();
+                ids.sort_unstable();
+                if ids.is_empty() || !page_signatures.insert(ids) {
+                    break;
+                }
+                self.log(
+                    "search_results",
+                    format!(
+                        "关键词 {keyword} 第 {} 组核对到 {} 个职位",
+                        turns + 1,
+                        jobs.len()
+                    ),
+                    None,
+                    "INFO",
+                );
+                for mut job in jobs {
+                    if self.limit_reached() {
+                        return Ok(());
+                    }
+                    if !seen.insert(job.job_id.clone()) {
+                        continue;
+                    }
+                    if states.contains_key(&job.job_id)
+                        && !deferred.contains(&job.job_id)
+                        && self.allowed_job_ids.is_none()
+                    {
+                        continue;
+                    }
+                    job.search_keyword = keyword.clone();
+                    if job.source.is_empty() {
+                        job.source = "已验证搜索结果".into();
+                    }
+                    self.run_single_isolated(adapter, page, job).await?;
+                }
                 if self.limit_reached() {
                     return Ok(());
                 }
-                if !seen.insert(job.job_id.clone()) {
-                    continue;
+                if turns >= self.config.search.max_scrolls.unwrap_or(0) {
+                    break;
                 }
-                if states.contains_key(&job.job_id)
-                    && !deferred.contains(&job.job_id)
-                    && self.allowed_job_ids.is_none()
+                self.control.checkpoint().await?;
+                if !controlled_request(adapter.next_results(page, &self.config), &self.control)
+                    .await?
                 {
-                    continue;
+                    break;
                 }
-                job.search_keyword = keyword.clone();
-                if job.source.is_empty() {
-                    job.source = "已验证搜索结果".into();
-                }
-                self.run_single_isolated(adapter, page, job).await?;
+                turns += 1;
+                jobs = controlled_request(
+                    adapter.iter_jobs(page, &self.config, &keyword),
+                    &self.control,
+                )
+                .await?;
             }
         }
         Ok(())
@@ -2022,6 +2173,9 @@ pub async fn run_task(
             "仅预览可以重新扫描；投递会保留扫描成果与去重记录".into(),
         ));
     }
+    if matches!(opts.mode, RunMode::Preview | RunMode::Send) {
+        kura_ai::matching::bind_resume_terms(&mut config, opts.resume.as_ref())?;
+    }
     let run_id = opts
         .run_id
         .clone()
@@ -2030,7 +2184,7 @@ pub async fn run_task(
 
     if opts.mode == RunMode::Verify {
         let verify_id = opts.verify_job_id.as_deref().unwrap_or("");
-        let (pending_job, _) = store.pending_message(verify_id)?;
+        let (pending_job, _) = store.verification_target(verify_id)?;
         config.platform = pending_job.platform;
     }
 
@@ -2092,9 +2246,12 @@ pub async fn run_task(
                     None,
                     "INFO",
                 );
-                adapter
-                    .ensure_logged_in(page.as_ref(), config.browser.login_timeout_seconds)
-                    .await?;
+                controlled_request(
+                    adapter.ensure_logged_in(page.as_ref(), config.browser.login_timeout_seconds),
+                    &runner.control,
+                )
+                .await?;
+                page.report_authenticated();
                 runner.log(
                     "login",
                     "已检测到登录状态；后续任务将复用此浏览器目录",
@@ -2122,7 +2279,12 @@ pub async fn run_task(
             }
             RunMode::Verify => {
                 let verify_id = opts.verify_job_id.as_deref().unwrap_or("");
-                let (job, _) = store.pending_message(verify_id)?;
+                let (job, planned) = store.verification_target(verify_id)?;
+                let expected = store.expected_delivery_message(verify_id)?.or_else(|| {
+                    let label = matches!(planned.as_str(), PLATFORM_DEFAULT_MESSAGE | YUPAO_MESSAGE
+                        | JOB51_MESSAGE | JOB58_MESSAGE | JOB58_GREETING | ZHAOPIN_PLATFORM_MESSAGE);
+                    (!label && !planned.trim().is_empty()).then_some(planned)
+                });
                 runner.log(
                     "verify",
                     "正在重新核对历史消息的职位、原文与送达回执",
@@ -2130,29 +2292,58 @@ pub async fn run_task(
                     "INFO",
                 );
                 if config.platform != Platform::Liepin {
-                    adapter
-                        .ensure_logged_in(page.as_ref(), config.browser.login_timeout_seconds)
-                        .await?;
+                    controlled_request(
+                        adapter
+                            .ensure_logged_in(page.as_ref(), config.browser.login_timeout_seconds),
+                        &runner.control,
+                    )
+                    .await?;
+                    page.report_authenticated();
                     if !matches!(
                         config.platform,
                         Platform::Job51 | Platform::Job58 | Platform::Yupao
                     ) {
-                        let _ = adapter.inspect_job(page.as_ref(), &job, &config).await;
+                        adapter.inspect_job(page.as_ref(), &job, &config).await?;
                     }
                 }
-                let receipt = adapter.delivery_receipt(page.as_ref(), &job).await?;
+                let receipt = controlled_request(
+                    adapter.delivery_receipt(page.as_ref(), &job, expected.as_deref(), &config),
+                    &runner.control,
+                )
+                .await?;
                 if !receipt.status.is_success() {
-                    return Err(KuraError::NeedsAttention(
-                        "没有找到这条历史消息的明确送达回执，原状态保留".into(),
-                    ));
+                    return Err(KuraError::NeedsAttention(format!("{}，原状态保留", receipt.note)));
                 }
-                store.settle_delivery(
-                    &job.job_id,
-                    receipt.status.as_str(),
-                    &receipt.note,
-                    receipt.message.as_deref(),
-                )?;
-                runner.log("receipt_verified", receipt.note, Some(&job), "INFO");
+                let confirmed = matches!(
+                    store.blocked(&job.job_id)?.as_deref(),
+                    Some("sent" | "resume_sent")
+                );
+                if !confirmed {
+                    store.settle_delivery(
+                        &job.job_id,
+                        receipt.status.as_str(),
+                        &receipt.note,
+                        receipt.message.as_deref(),
+                    )?;
+                }
+                if let Some(conv) = receipt
+                    .conversation_id
+                    .filter(|_| job.platform == Platform::Yupao)
+                {
+                    let mut linked = job.clone();
+                    linked.extra.insert("conversationId".into(), json!(conv));
+                    store.upsert_job(&linked)?;
+                }
+                runner.log(
+                    if confirmed {
+                        "receipt_reconfirmed"
+                    } else {
+                        "receipt_verified"
+                    },
+                    receipt.note,
+                    Some(&job),
+                    "INFO",
+                );
             }
             RunMode::Preview | RunMode::Send => {
                 runner.log(
@@ -2161,11 +2352,31 @@ pub async fn run_task(
                     None,
                     "INFO",
                 );
-                adapter
-                    .ensure_logged_in(page.as_ref(), config.browser.login_timeout_seconds)
-                    .await?;
+                controlled_request(
+                    adapter.ensure_logged_in(page.as_ref(), config.browser.login_timeout_seconds),
+                    &runner.control,
+                )
+                .await?;
+                page.report_authenticated();
                 let exec_res = runner.execute(adapter.as_ref(), page.as_ref()).await;
-                let _ = adapter.cleanup(page.as_ref()).await;
+                // The last confirmed message is durable. Closing an empty chat
+                // pane is optional at the end, but mandatory before another job.
+                // Do not issue a second close on a failed or interrupted cleanup.
+                if config.platform != Platform::Yupao {
+                    let _ = adapter.cleanup(page.as_ref()).await;
+                } else if exec_res.is_ok() && runner.attempts > 0 {
+                    if let Err(err) = adapter.cleanup(page.as_ref()).await {
+                        runner.log(
+                            "drawer_retained",
+                            format!(
+                                "本轮投递已结束，保留聊天窗口和原回执。{}",
+                                err.clean_message()
+                            ),
+                            None,
+                            "WARNING",
+                        );
+                    }
+                }
                 exec_res?;
             }
             other => {
@@ -2186,7 +2397,11 @@ pub async fn run_task(
             } else {
                 "任务完成".to_string()
             };
-            ("completed", note, "INFO", "complete")
+            if opts.mode == RunMode::Send && runner.counts.sent == 0 && runner.counts.errors > 0 {
+                ("needs_attention", note, "WARNING", "needs_attention")
+            } else {
+                ("completed", note, "INFO", "complete")
+            }
         }
         Err(KuraError::WindowEnded(msg)) => ("completed", msg, "INFO", "window_ended"),
         Err(KuraError::StopRequested(reason)) => {

@@ -30,7 +30,9 @@ fn all_six_platforms_registered_with_expected_capabilities() {
     assert!(Platform::Job58.is_chrome_platform());
     assert!(Platform::Yupao.is_chrome_platform());
 
-    assert!(!Platform::Zhaopin.supports_reply());
+    // Existing, confirmed applications support an individually checked web chat.
+    assert!(Platform::Zhaopin.supports_reply());
+    assert!(Platform::Zhaopin.supports_auto_reply());
     assert!(Platform::Boss.supports_reply());
     assert!(Platform::Liepin.supports_reply());
     assert!(Platform::Job51.supports_reply());

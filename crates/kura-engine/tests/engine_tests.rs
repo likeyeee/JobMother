@@ -75,6 +75,9 @@ struct MockAdapter {
     jobs: Vec<Job>,
     list_bound: bool,
     greets: AtomicUsize,
+    deliveries: Mutex<Vec<(String, Option<String>)>>,
+    receipt: SendStatus,
+    post_actions: AtomicUsize,
     custom_sends: AtomicUsize,
     detail_overrides: Mutex<HashMap<String, Job>>,
     conversations: Mutex<Vec<ConversationData>>,
@@ -88,6 +91,9 @@ impl MockAdapter {
             jobs,
             list_bound: false,
             greets: AtomicUsize::new(0),
+            deliveries: Mutex::new(vec![]),
+            receipt: SendStatus::Sent,
+            post_actions: AtomicUsize::new(0),
             custom_sends: AtomicUsize::new(0),
             detail_overrides: Mutex::new(HashMap::new()),
             conversations: Mutex::new(vec![]),
@@ -112,12 +118,13 @@ impl PlatformAdapter for MockAdapter {
         Ok(job.clone())
     }
     async fn preflight(&self, _: &dyn PageHandle, _: &Job, _: &Config) -> Result<(), KuraError> { Ok(()) }
-    async fn greet(&self, _: &dyn PageHandle, _: &Job, msg: Option<&str>, _: &Config) -> Result<SendResult, KuraError> {
+    async fn greet(&self, _: &dyn PageHandle, job: &Job, msg: Option<&str>, _: &Config) -> Result<SendResult, KuraError> {
         self.greets.fetch_add(1, Ordering::SeqCst);
-        Ok(SendResult::new(SendStatus::Sent, "已送达", msg.map(str::to_string)))
+        self.deliveries.lock().unwrap().push((job.job_id.clone(), msg.map(str::to_string)));
+        Ok(SendResult::new(self.receipt, "模拟平台回执", msg.map(str::to_string)))
     }
     async fn verify_approved_job(&self, _: &dyn PageHandle, _: &Job, _: &Config) -> Result<(), KuraError> { Ok(()) }
-    async fn delivery_receipt(&self, _: &dyn PageHandle, _: &Job) -> Result<SendResult, KuraError> {
+    async fn delivery_receipt(&self, _: &dyn PageHandle, _: &Job, _: Option<&str>, _: &Config) -> Result<SendResult, KuraError> {
         Ok(SendResult::new(SendStatus::Sent, "回执确认", None))
     }
     async fn read_conversation(&self, _: &dyn PageHandle, _: &Job, _: &Config) -> Result<ConversationData, KuraError> {
@@ -127,6 +134,10 @@ impl PlatformAdapter for MockAdapter {
         } else {
             Ok(q.first().cloned().unwrap_or_default())
         }
+    }
+    async fn post_delivery(&self, _: &dyn PageHandle, _: &Job, _: &Config) -> Result<SendResult, KuraError> {
+        self.post_actions.fetch_add(1, Ordering::SeqCst);
+        Err(KuraError::ContactNotStarted("IM 未配置".into()))
     }
     async fn send_custom(&self, _: &dyn PageHandle, _: &Job, text: &str, _: &Config) -> Result<SendResult, KuraError> {
         self.custom_sends.fetch_add(1, Ordering::SeqCst);
@@ -198,6 +209,158 @@ fn make_boss_job(id: &str, title: &str, desc: &str) -> Job {
     job.location = "南京".into();
     job.description = desc.into();
     job
+}
+
+fn presenter_job(platform: Platform, n: usize, title: &str) -> Job {
+    let num = 100001 + n;
+    let url = match platform {
+        Platform::Boss => format!("https://www.zhipin.com/job_detail/{num}.html"),
+        Platform::Zhaopin => format!("https://www.zhaopin.com/jobdetail/{num}.htm"),
+        Platform::Liepin => format!("https://www.liepin.com/job/{num}.shtml"),
+        Platform::Job51 => format!("https://jobs.51job.com/hangzhou/{num}.html"),
+        Platform::Job58 => format!("https://hz.58.com/zpshipin/{num}x.shtml"),
+        Platform::Yupao => format!("https://www.yupao.com/zhaogong/{num}.html"),
+    };
+    let id = match platform {
+        Platform::Boss => num.to_string(),
+        Platform::Liepin => format!("liepin:1:{num}"),
+        _ => format!("{}:{num}", platform.as_str()),
+    };
+    let mut job = Job::new(id, title, "测试公司", url);
+    job.platform = platform;
+    job.location = "杭州".into();
+    job.salary = "10-20K".into();
+    job.description = "商品讲解，直播带货，与场控及助播合作".into();
+    job
+}
+
+fn presenter_config(platform: Platform) -> Config {
+    let mut cfg = Config { platform, ..Default::default() };
+    cfg.search.keywords = vec!["游戏主播".into(), "电商主播".into()];
+    cfg.search.city = "杭州".into();
+    cfg.match_config.mode = MatchMode::Broad;
+    cfg.match_config.resume_any = vec!["带货".into(), "游戏".into()];
+    cfg.match_config.title_any = vec!["主播".into()];
+    cfg.match_config.title_exclude = vec!["运营".into(), "助播".into()];
+    cfg.message.mode = match platform {
+        Platform::Job51 | Platform::Job58 => MessageMode::Platform,
+        _ => MessageMode::Custom,
+    };
+    cfg.message.template = "您好，想了解{title}岗位的工作安排。".into();
+    cfg.run.daily_limit = Some(3);
+    cfg.run.max_sends = 1;
+    cfg.run.action_delay = (0., 0.);
+    cfg.run.job_delay = (0., 0.);
+    cfg.run.cooldown_seconds = (0., 0.);
+    cfg
+}
+
+fn presenter_opts(mode: RunMode) -> RunOptions {
+    let resume = kura_ai::resume::ResumeDocument {
+        source_name: "test.txt".into(),
+        text: "电商主播，直播带货与商品讲解".into(),
+        imported_at: String::new(),
+        profile: None,
+        profile_model: String::new(),
+        analyzed_at: String::new(),
+    };
+    RunOptions { mode, resume: Some(resume), ..Default::default() }
+}
+
+#[tokio::test]
+async fn three_rounds_per_platform_preview_delivery_dedup_quota_and_restart() {
+    for platform in Platform::ALL {
+        let dir = temp_dir(platform.as_str());
+        let cfg = presenter_config(platform);
+        let mut jobs = vec![presenter_job(platform, 0, "主播运营"), presenter_job(platform, 1, "游戏主播")];
+        jobs[1].description = "操作游戏直播设备".into();
+        for n in 2..6 {
+            jobs.push(presenter_job(platform, n, "电商主播"));
+        }
+        let mut mock = MockAdapter::new(platform, jobs.clone());
+        mock.list_bound = matches!(platform, Platform::Job51 | Platform::Yupao);
+        let adapter = Arc::new(mock);
+        // Reopen the real SQLite store on every pass, like separate desktop sessions.
+        for round in 0..=4 {
+            let store = Arc::new(Store::open(&dir).unwrap());
+            let mode = if round == 0 { RunMode::Preview } else { RunMode::Send };
+            let rec = run_task(
+                cfg.clone(), &dir, store.clone(), Arc::new(DummyBrowser),
+                adapter.clone(), None, EventHub::default(), presenter_opts(mode),
+            ).await.unwrap();
+            assert_eq!(rec.status, "completed", "{platform:?} round {round}: {}", rec.note);
+            if round == 0 {
+                assert_eq!((rec.matched, rec.skipped), (4, 2), "{platform:?}");
+            }
+            let expected = usize::from((1..=3).contains(&round));
+            assert_eq!((rec.attempts, rec.sent), (expected as i64, expected as i64), "{platform:?} round {round}");
+            assert_eq!(store.attempts_today().unwrap(), round.min(3));
+            assert_eq!(adapter.greets.load(Ordering::SeqCst), round.min(3));
+        }
+        let deliveries = adapter.deliveries.lock().unwrap();
+        for (n, (id, msg)) in deliveries.iter().enumerate() {
+            assert_eq!(id, &jobs[n + 2].job_id);
+            if matches!(platform, Platform::Job51 | Platform::Job58) {
+                assert!(msg.is_none());
+            } else {
+                assert!(msg.as_ref().unwrap().contains("电商主播"));
+            }
+        }
+        drop(deliveries);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_receipt_halts_batch_and_never_retries_that_job() {
+    let dir = temp_dir("unclear_receipt");
+    let mut cfg = presenter_config(Platform::Boss);
+    cfg.run.max_sends = 3;
+    let job = presenter_job(cfg.platform, 1, "带货主播");
+    let mut mock = MockAdapter::new(cfg.platform, vec![job.clone(), presenter_job(cfg.platform, 2, "带货主播")]);
+    mock.receipt = SendStatus::Unknown;
+    let adapter = Arc::new(mock);
+    let store = Arc::new(Store::open(&dir).unwrap());
+    let rec = run_task(
+        cfg.clone(), &dir, store.clone(), Arc::new(DummyBrowser), adapter.clone(), None,
+        EventHub::default(), presenter_opts(RunMode::Send),
+    ).await.unwrap();
+    assert_eq!(rec.status, "needs_attention");
+    assert_eq!((rec.attempts, rec.sent), (1, 0));
+    assert_eq!(store.blocked(&job.job_id).unwrap().as_deref(), Some("unknown"));
+    let retry = Arc::new(MockAdapter::new(cfg.platform, vec![job]));
+    let next = run_task(
+        cfg, &dir, store, Arc::new(DummyBrowser), retry.clone(), None,
+        EventHub::default(), presenter_opts(RunMode::Send),
+    ).await.unwrap();
+    assert_eq!(next.attempts, 0);
+    assert_eq!(retry.greets.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn resume_filter_requires_evidence_and_prevents_detail_substitution() {
+    let dir = temp_dir("resume_filter");
+    let cfg = presenter_config(Platform::Boss);
+    let job = presenter_job(cfg.platform, 2, "电商主播");
+    let adapter = Arc::new(MockAdapter::new(cfg.platform, vec![job.clone()]));
+    let store = Arc::new(Store::open(&dir).unwrap());
+    let attempt = |opts| run_task(
+        cfg.clone(), &dir, store.clone(), Arc::new(DummyBrowser), adapter.clone(),
+        None, EventHub::default(), opts,
+    );
+    let err = attempt(RunOptions { mode: RunMode::Send, ..Default::default() }).await.unwrap_err();
+    assert!(err.to_string().contains("简历"));
+    let mut alternate = presenter_opts(RunMode::Send);
+    alternate.resume.as_mut().unwrap().text = "游戏主播".into();
+    assert_eq!(attempt(alternate).await.unwrap().matched, 0);
+    let different = presenter_job(cfg.platform, 3, "电商主播");
+    adapter.detail_overrides.lock().unwrap().insert(job.job_id, different);
+    let rec = attempt(presenter_opts(RunMode::Send)).await.unwrap();
+    assert_eq!(rec.status, "needs_attention");
+    assert_eq!(adapter.greets.load(Ordering::SeqCst), 0);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -288,7 +451,8 @@ async fn send_mode_reserves_atomically_and_runs_job51_greeting_hook() {
     assert_eq!(rec.status, "completed");
     assert_eq!(rec.sent, 1);
     assert_eq!(adapter.greets.load(Ordering::SeqCst), 1);
-    assert_eq!(adapter.custom_sends.load(Ordering::SeqCst), 1);
+    assert_eq!(adapter.post_actions.load(Ordering::SeqCst), 1);
+    assert_eq!(adapter.custom_sends.load(Ordering::SeqCst), 0);
     assert_eq!(store.blocked("job51:12345").unwrap().as_deref(), Some("sent"));
     let _ = std::fs::remove_dir_all(&dir);
 }

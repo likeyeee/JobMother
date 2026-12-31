@@ -459,6 +459,9 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--b
 .preset-title-block p { margin: 2px 0 0; font-size: 12px; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .preset-header-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .preset-header-actions .btn.sm { height: 31px; }
+/* Keep tabs in place when blur commits the last pending skill or keyword. */
+.preset-header-actions .settings-status-slot { width: 80px; justify-content: center; }
+.preset-header-inner .preset-title-block { flex: 1 1 210px; }
 .preset-content { max-width: 824px; margin: 0 auto; padding: 4px 32px 32px; }
 
 .flush-section { padding: 18px 0 20px; display: flex; flex-direction: column; gap: 12px; border-bottom: 1px solid var(--preset-hairline); }
@@ -554,6 +557,10 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--b
 .rrd-textarea:focus { box-shadow: none; background: transparent; }
 
 /* Structured Talent Persona Cards (Linear / Read.cv aesthetic) */
+.resume-directions { border-color: var(--border); }
+.resume-direction { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.resume-direction strong { font-size: 13px; color: var(--fg-strong); }
+.resume-direction span { display: block; margin-top: 3px; font-size: 12px; color: var(--fg-subtle); overflow-wrap: anywhere; }
 .persona-section { display: flex; flex-direction: column; gap: 12px; }
 .persona-card {
   border: 1px solid var(--border); border-radius: 10px; background: var(--bg-surface);

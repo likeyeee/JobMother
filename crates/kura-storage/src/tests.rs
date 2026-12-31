@@ -36,6 +36,44 @@ impl Drop for TempDir {
     }
 }
 
+#[test]
+fn log_filters_apply_before_the_page_limit() {
+    let dir = TempDir::new("filtered-events");
+    let store = Store::open(dir.path()).unwrap();
+    let first = store
+        .record_event(None, "WARNING", "old_warning", "请检查搜索结果", None)
+        .unwrap();
+    for i in 0..252 {
+        store
+            .record_event(None, "INFO", "progress", &format!("进度 {i}"), None)
+            .unwrap();
+    }
+    let latest = store
+        .record_event(None, "WARN", "latest_warning", "已停止", None)
+        .unwrap();
+    let warnings = store.filtered_events(Some("warn"), None, "", 250).unwrap();
+    assert_eq!(
+        warnings.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [latest, first]
+    );
+    let earlier = store
+        .filtered_events(Some("WARNING"), None, "OLD_WARNING", 1)
+        .unwrap();
+    assert_eq!(earlier[0].id, first);
+    assert_eq!(
+        store.filtered_events(None, None, "搜索结果", 1).unwrap()[0].id,
+        first
+    );
+    assert!(store
+        .filtered_events(Some("info"), None, "搜索结果", 250)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store.filtered_events(None, None, "", 250).unwrap().len(),
+        250
+    );
+}
+
 fn sample_job(id: &str, platform: Platform) -> Job {
     let mut job = Job::new(
         id,
@@ -215,6 +253,69 @@ fn atomic_reserve_prevents_double_spend_across_threads() {
     store.resolve_delivery(&job.job_id, "not_sent", "网页未找到会话").unwrap();
     assert_eq!(store.blocked(&job.job_id).unwrap(), None);
     assert_eq!(store.reserve(&job, "run-1", "retry-msg", Some(5), None).unwrap(), None);
+}
+
+#[test]
+fn zhaopin_inbox_membership_does_not_authorize_an_unconfirmed_job() {
+    let store = Store::open_in_memory().unwrap();
+    let mut job = sample_job("zhaopin:existing", Platform::Zhaopin);
+    job.extra
+        .insert("originalGreetingDigest".into(), json!("not a receipt"));
+    store.mark_reply_contact(&job).unwrap();
+    assert!(store.reply_job(&job.job_id).is_err());
+    assert!(store.reply_contacts(Some("zhaopin")).unwrap().is_empty());
+    assert!(store
+        .get_job(&job.job_id)
+        .unwrap()
+        .unwrap()
+        .extra
+        .get("originalGreetingDigest")
+        .is_none());
+}
+
+#[test]
+fn independent_reply_reservation_is_counted_once_and_uses_no_delivery_quota() {
+    let store = Store::open_in_memory().unwrap();
+    let job = sample_job("r-only", Platform::Boss);
+    store.upsert_job(&job).unwrap();
+    store.start_run("check", "reply_auto").unwrap();
+    let ctx = json!({"fingerprint":"turn","replyKey":"","messages":[]});
+    store
+        .save_reply("q1", &job.job_id, &ctx, "model", "draft", "auto", None)
+        .unwrap();
+    assert!(store
+        .reserve_reply("q1", "check", "draft", Some(0))
+        .is_err());
+    assert_eq!(store.run("check").unwrap().unwrap().attempts, 0);
+    store
+        .reserve_reply_with_quota("q1", "check", "draft", Some(0), true)
+        .unwrap();
+    assert!(store
+        .reserve_reply_with_quota("q1", "check", "draft", None, true)
+        .is_err());
+    assert_eq!(store.attempts_today().unwrap(), 0);
+    assert_eq!(store.run("check").unwrap().unwrap().attempts, 1);
+    store.recover().unwrap();
+    assert!(store.check_reply_pending(&job.job_id).is_err());
+    assert_eq!(store.reply("q1").unwrap()["status"], "unknown");
+}
+
+#[test]
+fn fallback_key_and_confirmed_state_cannot_be_overwritten_by_later_scans() {
+    let store = Store::open_in_memory().unwrap();
+    let job = sample_job("check-fp", Platform::Boss);
+    store.upsert_job(&job).unwrap();
+    let turn = json!({"fingerprint":"fp","replyKey":""});
+    store
+        .record_auto_check(&job.job_id, &turn, "sent", "receipt")
+        .unwrap();
+    store
+        .record_auto_check(&job.job_id, &turn, "skipped", "later scan")
+        .unwrap();
+    let record = store.auto_reply_check(&job.job_id, "fp").unwrap().unwrap();
+    assert_eq!(record["status"], "sent");
+    assert_eq!(record["note"], "receipt");
+    assert!(store.auto_reply_check(&job.job_id, "").unwrap().is_none());
 }
 
 #[test]

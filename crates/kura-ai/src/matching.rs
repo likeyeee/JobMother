@@ -31,6 +31,12 @@ impl Rejection {
     }
 
     pub fn message(&self) -> String {
+        if self.rule.get("resume_any").is_some() {
+            return "职位与简历没有共同命中的匹配词".into();
+        }
+        if let Some(term) = self.rule.get("title_exclude").and_then(Value::as_str) {
+            return format!("职位名称命中排除词：{term}");
+        }
         if self.code == SkipCode::DescriptionMissing {
             if let Some(words) = self
                 .rule
@@ -142,6 +148,53 @@ fn casefold_basic(s: &str) -> String {
     s.chars().flat_map(|c| c.to_lowercase()).collect()
 }
 
+/// Constrain a task-local copy using only terms the user chose. Never turn free-form
+/// resume text into a public search query. Changing the active terms changes the scan key.
+pub fn bind_resume_terms(
+    config: &mut kura_types::Config,
+    resume: Option<&crate::resume::ResumeDocument>,
+) -> Result<(), kura_types::KuraError> {
+    if config.match_config.resume_any.is_empty() {
+        return Ok(());
+    }
+    let text = resume.map(|doc| normalized_keyword_text(&doc.text))
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| kura_types::KuraError::Config(
+            "已启用简历匹配，请先导入默认简历或该账号的独立简历".into(),
+        ))?;
+    let terms: Vec<_> = config.match_config.resume_any.iter()
+        .filter(|term| {
+            let normalized = normalized_keyword_text(term);
+            !normalized.is_empty() && text.contains(&normalized)
+        })
+        .cloned()
+        .collect();
+    if terms.is_empty() {
+        return Err(kura_types::KuraError::Config(
+            "简历正文未命中任何简历匹配词，请检查简历或修改匹配词，未开始任务".into(),
+        ));
+    }
+    config.match_config.resume_any = terms;
+    // Use the analyzed profile to prioritize confirmed specialties, without
+    // introducing terms that are absent from the original resume or settings.
+    if let Some(profile) = resume.and_then(|doc| doc.profile.as_ref()) {
+        let profile_terms: Vec<_> = profile.target_roles.iter().chain(&profile.match_terms)
+            .map(|s| normalized_keyword_text(s)).collect();
+        config.match_config.resume_any.sort_by_key(|word|
+            !profile_terms.contains(&normalized_keyword_text(word)));
+    }
+    // The UI already offers keywords derived from the analyzed resume.
+    // Respect the applicant's final ordering, especially with a scan cap.
+    Ok(())
+}
+
+/// Local overlap after bind_resume_terms has filtered the account's word list.
+pub fn matched_resume_terms<'a>(job: &Job, config: &'a MatchConfig) -> Vec<&'a str> {
+    let fields = [&job.title, &job.tags, &job.description].map(|s| normalized_keyword_text(s));
+    config.resume_any.iter().filter(|word| required_keyword_present(word, &fields))
+        .map(String::as_str).collect()
+}
+
 /// Evaluate local matching rules for a single job (list phase when `detail == false`,
 /// detail phase when `detail == true`).
 pub fn evaluate_match(job: &Job, config: &MatchConfig, detail: bool) -> Option<Rejection> {
@@ -165,9 +218,37 @@ pub fn evaluate_match(job: &Job, config: &MatchConfig, detail: bool) -> Option<R
         ));
     }
 
-    let company = casefold_basic(&job.company);
+    // Truncation can hide a required word, but cannot undo a visible
+    // exclusion. Avoid loading a detail page just to reject it again.
+    if !config.title_exclude.is_empty() {
+        let compact = normalized_keyword_text(&title);
+        if let Some(term) = config.title_exclude.iter().find(|w| {
+            let word = normalized_keyword_text(w);
+            !word.is_empty() && compact.contains(&word)
+        }) {
+            return Some(Rejection::new(
+                SkipCode::KeywordExcluded,
+                json!({ "title_exclude": term }),
+            ));
+        }
+    }
+    if detail && !config.resume_any.is_empty() && matched_resume_terms(job, config).is_empty() {
+        return Some(Rejection::new(
+            SkipCode::DescriptionMissing,
+            json!({ "resume_any": true }),
+        ));
+    }
+
+    let company = normalized_keyword_text(&job.company);
+    let listed_company = job
+        .extra
+        .get("listed_company")
+        .and_then(Value::as_str)
+        .map(normalized_keyword_text)
+        .unwrap_or_default();
     for word in &config.exclude_companies {
-        if company.contains(&casefold_basic(word)) {
+        let key = normalized_keyword_text(word);
+        if !key.is_empty() && (company.contains(&key) || listed_company.contains(&key)) {
             return Some(Rejection::new(
                 SkipCode::CompanyExcluded,
                 json!({ "exclude_companies": [word] }),
@@ -175,12 +256,20 @@ pub fn evaluate_match(job: &Job, config: &MatchConfig, detail: bool) -> Option<R
         }
     }
 
-    let content = casefold_basic(&format!(
-        "{} {} {} {} {}",
-        job.title, job.company, job.tags, job.benefits, job.description
-    ));
+    // Location can be a separate field (e.g. “远程办公”). Normalize CJK
+    // spacing without creating matches across independent fields.
+    let content = [
+        &job.title,
+        &job.company,
+        &job.location,
+        &job.tags,
+        &job.benefits,
+        &job.description,
+    ]
+    .map(|field| normalized_keyword_text(field));
     for word in &config.exclude {
-        if content.contains(&casefold_basic(word)) {
+        let key = normalized_keyword_text(word);
+        if !key.is_empty() && content.iter().any(|field| field.contains(&key)) {
             return Some(Rejection::new(
                 SkipCode::KeywordExcluded,
                 json!({ "exclude": [word] }),
@@ -371,6 +460,33 @@ mod tests {
     }
 
     #[test]
+    fn truncated_title_still_honors_visible_exclusions() {
+        let mut job = sample_job();
+        job.extra.insert("titleTruncated".into(), json!(true));
+        job.title = "聊天陪玩主播/时间自由/接受…".into();
+        let mut cfg = MatchConfig {
+            title_any: vec!["主播".into()],
+            title_exclude: vec!["陪玩".into()],
+            ..Default::default()
+        };
+        for detail in [false, true] {
+            assert_eq!(
+                evaluate_match(&job, &cfg, detail).unwrap().code,
+                SkipCode::KeywordExcluded
+            );
+        }
+        cfg.title_exclude.clear();
+        job.company = "甲乙科技".into();
+        job.extra
+            .insert("listed_company".into(), json!("杭州甲乙科技有限公司"));
+        cfg.exclude_companies = vec!["杭州甲乙科技有限公司".into()];
+        assert_eq!(
+            evaluate_match(&job, &cfg, false).unwrap().code,
+            SkipCode::CompanyExcluded
+        );
+    }
+
+    #[test]
     fn pua_salary_rejected_only_when_unknown_skip_and_detail() {
         let mut cfg = MatchConfig {
             salary_min: Some(10_000),
@@ -425,6 +541,49 @@ mod tests {
             evaluate_match(&job, &cfg, false).unwrap().code,
             SkipCode::KeywordExcluded
         );
+    }
+
+    #[test]
+    fn resume_priorities_do_not_override_the_chosen_search_order() {
+        let mut cfg = kura_types::Config::default();
+        let keywords = vec![
+            "带货主播".to_string(),
+            "电商主播".to_string(),
+            "电商带货主播".to_string(),
+        ];
+        cfg.search.keywords = keywords.clone();
+        cfg.match_config.resume_any =
+            vec!["商品讲解".into(), "电商带货主播".into(), "无依据".into()];
+        let doc:crate::resume::ResumeDocument=serde_json::from_value(serde_json::json!({
+            "source_name":"resume.txt","text":"电商带货主播，商品讲解","imported_at":"test",
+            "profile":{"summary":"主播","skills":[],"strengths":[],"experiences":[],"target_roles":["电商带货主播"]}
+        })).unwrap();
+        bind_resume_terms(&mut cfg, Some(&doc)).unwrap();
+        assert_eq!(cfg.search.keywords, keywords);
+        assert_eq!(cfg.match_config.resume_any, ["电商带货主播", "商品讲解"]);
+    }
+
+    #[test]
+    fn exclusions_match_location_and_do_not_cross_fields() {
+        let mut job = sample_job();
+        let cfg = MatchConfig {
+            exclude: vec!["远程办公".into(), "广东梅州".into()],
+            ..Default::default()
+        };
+        job.location = "远 程 办 公".into();
+        assert_eq!(
+            evaluate_match(&job, &cfg, false).unwrap().code,
+            SkipCode::KeywordExcluded
+        );
+        job.location = "萧山区".into();
+        job.title = "电商主播（工作地广东 梅州）".into();
+        assert_eq!(
+            evaluate_match(&job, &cfg, true).unwrap().code,
+            SkipCode::KeywordExcluded
+        );
+        job.title = "广东".into();
+        job.company = "梅州".into();
+        assert!(evaluate_match(&job, &cfg, true).is_none());
     }
 
     #[test]

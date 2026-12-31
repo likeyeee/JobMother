@@ -77,7 +77,7 @@ test("authenticated account never renders as 待登录 or 待扫码 and supports
 
 test("property test: normalizeCardStatus matrix preserves priority invariants", () => {
   const rawStatuses = ["idle", "running", "paused", "resting", "completed", "failed", "needs_attention"];
-  const logins = ["authenticated", "signed-out", "verification", "unknown"];
+  const logins = ["authenticated", "signed-out", "verification", "restricted", "unknown"];
   for (const raw of rawStatuses) {
     for (const login of logins) {
       for (const active of [false, true]) {
@@ -89,13 +89,35 @@ test("property test: normalizeCardStatus matrix preserves priority invariants", 
           if (login === "unknown") {
             assert.notEqual(st, "login_required", `unknown state must never falsely show 待扫码 (${raw})`);
           }
-          if (!paused && raw !== "paused" && raw !== "resting" && login === "verification") {
+          if (!paused && raw !== "paused" && raw !== "resting" && ["restricted","verification"].includes(login)) {
             assert.equal(st, "needs_attention");
           }
         }
       }
     }
   }
+});
+
+test("live login and task states supersede stale run history", () => {
+  for (const raw of ["completed", "failed", "interrupted"]) {
+    assert.equal(normalizeCardStatus(raw, "signed-out", false, false), "login_required");
+    assert.equal(normalizeCardStatus(raw, "authenticated", true, false), "running");
+  }
+  const row = normalizeCard({id:"yupao-1", platform:"yupao", mode:"preview", status:"paused",
+    metrics:{scanned:100, matched:50, sent:2}, progress:{scanned:3, matched:1, sent:0}});
+  assert.equal(row.active, true);
+  assert.equal(row.paused, true);
+  assert.equal(row.scanned, 3);
+  assert.equal(row.matched, 1);
+  assert.equal(row.sent, 0);
+  const store = createStore();
+  store.accounts.set(row.id, row);
+  store.accountOrder = [row.id];
+  store.selectedIds.add(row.id);
+  const html = renderAccountsPage(store);
+  assert.match(html, /data-batch-action="resume"/);
+  assert.match(html, /data-acct-stop="yupao-1"/);
+  assert.doesNotMatch(html, /data-acct-remove="yupao-1"/);
 });
 
 function extractGuardProbeJs(platform) {
@@ -107,7 +129,7 @@ function extractGuardProbeJs(platform) {
   return match[1];
 }
 
-function runProbeInMockDom(script, { protocol = "https:", hostname, pathname = "/", selectors = {} }) {
+function runProbeInMockDom(script, { protocol = "https:", hostname, pathname = "/", selectors = {}, notice = "" }) {
   const makeNode = (def) => ({
     innerText: def.text ?? "",
     textContent: def.text ?? "",
@@ -119,6 +141,7 @@ function runProbeInMockDom(script, { protocol = "https:", hostname, pathname = "
     location: { protocol, hostname, pathname },
     getComputedStyle: (el) => el._style,
     document: {
+      body: { innerText: notice },
       querySelectorAll: (sel) => {
         const hits = [];
         for (const [key, list] of Object.entries(selectors)) {
@@ -130,6 +153,23 @@ function runProbeInMockDom(script, { protocol = "https:", hostname, pathname = "
   };
   return vm.runInNewContext(script, ctx);
 }
+
+test("58 distinguishes a platform refusal from a verification step", () => {
+  const guard = extractGuardProbeJs("job58");
+  const hostname = "callback.58.com";
+  assert.equal(runProbeInMockDom(guard, { hostname, notice: "请完成安全验证" }), "verification");
+  const refusal = "系统检测到您疑似使用网页抓取工具访问本\n网站";
+  const state = runProbeInMockDom(guard, { hostname, notice: refusal });
+  assert.equal(state, "restricted");
+  const card = normalizeCard({ id: "a58", platform: "job58", loginState: state, status: "completed" });
+  assert.equal(card.status, "needs_attention");
+  const store = createStore();
+  store.accounts.set(card.id, card);
+  store.accountOrder = [card.id];
+  const html = renderAccountsPage(store);
+  assert.match(html, /平台限制访问/);
+  assert.doesNotMatch(html, /疑似使用网页抓取工具/);
+});
 
 test("BOSS guard.rs probe script accurately detects logged-in homepage, jobs page, login page, captcha, and loading shell", () => {
   const bossScript = extractGuardProbeJs("boss");
@@ -241,7 +281,13 @@ test("resolveOpenPreviewPlan attaches read-only when running/paused instead of t
   store.accounts.set("boss-1", runningCard);
   store.previewAccountId = "boss-1";
   const html = renderPreviewDrawer(store);
-  assert.ok(html.includes("投递中 · 实时监看"), "running preview should display live watch pill");
+  assert.ok(html.includes("投递中 · 实时监看"), "running delivery should display live watch pill");
+  runningCard.mode = "preview";
+  const preview = renderPreviewDrawer(store);
+  assert.match(preview, /匹配预览中 · 实时监看/);
+  assert.doesNotMatch(preview, /投递中 · 实时监看/);
+  runningCard.mode = "verify";
+  assert.match(renderPreviewDrawer(store), /回执核对中 · 实时监看/);
   assert.ok(html.includes('data-pv-nav="jobs" disabled'), "manual jobs nav must be disabled while running");
   assert.ok(html.includes('data-pv-nav="reload" disabled'), "manual reload must be disabled while running");
   assert.ok(html.includes("data-close-preview"), "collapse button must remain available");

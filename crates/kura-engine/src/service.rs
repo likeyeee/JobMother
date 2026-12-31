@@ -38,6 +38,71 @@ use uuid::Uuid;
 pub type AdapterFactory = Arc<dyn Fn(Platform) -> Option<Arc<dyn PlatformAdapter>> + Send + Sync>;
 type DriverPair = (Arc<dyn BrowserDriver>, Arc<dyn PlatformAdapter>);
 
+/// One cancellable analysis per resume. The caller holds the lease until the
+/// revision check and save finish. A failed request cannot keep the UI locked.
+#[derive(Clone, Default)]
+pub(crate) struct AnalysisSlot(Arc<Mutex<Option<CancellationToken>>>);
+
+pub(crate) struct AnalysisLease {
+    owner: AnalysisSlot,
+    cancel: CancellationToken,
+}
+
+impl AnalysisSlot {
+    pub(crate) fn begin(&self) -> Result<AnalysisLease, KuraError> {
+        let mut active = self.0.lock().unwrap();
+        if active.is_some() {
+            return Err(KuraError::Config(
+                "该简历正在分析，请等待完成或取消本次分析".into(),
+            ));
+        }
+        let cancel = CancellationToken::new();
+        *active = Some(cancel.clone());
+        Ok(AnalysisLease {
+            owner: self.clone(),
+            cancel,
+        })
+    }
+
+    pub(crate) fn cancel(&self) -> bool {
+        if let Some(token) = self.0.lock().unwrap().as_ref() {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+}
+
+impl Drop for AnalysisLease {
+    fn drop(&mut self) {
+        self.owner.0.lock().unwrap().take();
+    }
+}
+
+impl AnalysisLease {
+    pub(crate) async fn analyze(
+        &self,
+        llm: &dyn LlmProvider,
+        cfg: &LlmConfig,
+        text: &str,
+    ) -> Result<AiResumeProfile, KuraError> {
+        let id = Uuid::new_v4().simple().to_string();
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                llm.cancel(&id);
+                Err(KuraError::StopRequested("已取消简历分析，未写入新画像".into()))
+            }
+            result = llm.analyze_resume(cfg, text, &id) => from_types_profile(&result?),
+        }
+    }
+}
+
 struct ActiveTask {
     run_id: String,
     cancel: CancellationToken,
@@ -50,6 +115,7 @@ pub struct KuraService {
     directory: PathBuf,
     config_path: PathBuf,
     config: Arc<Mutex<Config>>,
+    pending_config: Arc<Mutex<Option<Config>>>,
     store: Arc<Store>,
     events: EventHub,
     keys: KeyStore,
@@ -57,6 +123,7 @@ pub struct KuraService {
     browser: Option<Arc<dyn BrowserDriver>>,
     adapters: Option<AdapterFactory>,
     resume: Arc<Mutex<ResumeStore>>,
+    analysis: AnalysisSlot,
     fallback_resume_dir: Option<PathBuf>,
     replies: ReplyWorkflow,
     auto_replies: AutoReplyWorkflow,
@@ -217,6 +284,7 @@ impl KuraService {
             directory,
             config_path,
             config: Arc::new(Mutex::new(cfg)),
+            pending_config: Default::default(),
             store,
             events,
             keys,
@@ -224,6 +292,7 @@ impl KuraService {
             browser,
             adapters,
             resume,
+            analysis: AnalysisSlot::default(),
             fallback_resume_dir,
             replies,
             auto_replies,
@@ -260,6 +329,16 @@ impl KuraService {
     }
 
     pub fn config(&self) -> Config {
+        let mut pending = self.pending_config.lock().unwrap();
+        if pending.is_some() && !self.is_busy() && !self.is_scheduled() {
+            if let Some(next) = pending.take() {
+                let mut config = self.config.lock().unwrap();
+                if next.auto_reply.liepin_transport != config.auto_reply.liepin_transport {
+                    self.reset_reply_transport();
+                }
+                *config = next;
+            }
+        }
         self.config.lock().unwrap().clone()
     }
 
@@ -312,6 +391,7 @@ impl KuraService {
         cfg.browser.headless = false;
         cfg.validate()?;
         Self::write_config_atomic(&self.config_path, &cfg)?;
+        *self.pending_config.lock().unwrap() = None;
         *self.config.lock().unwrap() = cfg.clone();
         if emit_event {
             self.events.config_saved(cfg.platform);
@@ -319,13 +399,14 @@ impl KuraService {
         Ok(cfg)
     }
 
-    /// Persist `cfg` on disk without mutating in-memory config (used when account is currently running).
+    /// Keep the active task's copy intact and promote this preset once the account is idle.
     pub fn write_config_only(&self, mut cfg: Config) -> Result<Config, KuraError> {
         cfg.state_dir = self.directory.to_string_lossy().to_string();
         cfg.browser.cdp_url = None;
         cfg.browser.headless = false;
         cfg.validate()?;
         Self::write_config_atomic(&self.config_path, &cfg)?;
+        *self.pending_config.lock().unwrap() = Some(cfg.clone());
         Ok(cfg)
     }
 
@@ -334,7 +415,11 @@ impl KuraService {
     }
 
     pub fn schedule_status(&self) -> String {
-        self.scheduler.snapshot().status
+        self.scheduler.card_state().2
+    }
+
+    pub(crate) fn schedule_card_state(&self) -> (bool, bool, String, String, Option<f64>) {
+        self.scheduler.card_state()
     }
 
     pub fn auto_reply_status(&self) -> crate::auto_reply::AutoReplyState {
@@ -342,6 +427,7 @@ impl KuraService {
     }
 
     pub fn stop_for_removal(&self) {
+        self.analysis.cancel();
         self.scheduler.stop("账号已移除，停止定时挂机", false);
         self.stop_monitor();
         if let Some(active) = self.active_task.lock().unwrap().as_ref() {
@@ -371,6 +457,7 @@ impl KuraService {
             parsed.browser.headless = false;
         }
         Self::write_config_atomic(&self.config_path, &parsed)?;
+        *self.pending_config.lock().unwrap() = None;
         *self.config.lock().unwrap() = parsed.clone();
         self.events.config_saved(parsed.platform);
         Ok(parsed)
@@ -599,17 +686,16 @@ impl KuraService {
         if mode == RunMode::Verify {
             let (pending_job, _) = self
                 .store
-                .pending_message(verify_job_id.as_deref().unwrap_or(""))?;
+                .verification_target(verify_job_id.as_deref().unwrap_or(""))?;
             cfg.platform = pending_job.platform;
         }
+        let resume_doc = self.effective_resume_document();
         if matches!(mode, RunMode::Preview | RunMode::Send) {
+            kura_ai::matching::bind_resume_terms(&mut cfg, resume_doc.as_ref())?;
             validate_targets(&cfg)?;
             validate_platform(&cfg)?;
             if cfg.message.mode == kura_types::MessageMode::Ai {
-                let has_profile = self
-                    .effective_resume_document()
-                    .and_then(|d| d.profile)
-                    .is_some();
+                let has_profile = resume_doc.as_ref().and_then(|d| d.profile.as_ref()).is_some();
                 if !has_profile {
                     return Err(KuraError::Config(
                         "请先上传并分析简历，再使用 AI 岗位招呼".into(),
@@ -621,7 +707,6 @@ impl KuraService {
         let (browser, adapter) = self.require_browser_adapter(cfg.platform)?;
         let run_id = Uuid::new_v4().simple().to_string()[..12].to_string();
         let cancel = CancellationToken::new();
-        let resume_doc = self.effective_resume_document();
         let opts = RunOptions {
             mode,
             verify_job_id,
@@ -661,6 +746,9 @@ impl KuraService {
             "pause" | "run" | "stop" => raw_action,
             _ => return Err(KuraError::Config("无效的任务操作".into())),
         };
+        if action == "stop" && self.analysis.cancel() {
+            return Ok(self.snapshot());
+        }
         let reason = params
             .get("reason")
             .and_then(Value::as_str)
@@ -691,10 +779,28 @@ impl KuraService {
             }
         }
 
-        if let Some(latest) = self.store.latest_run()? {
-            if is_active(&self.directory) || self.is_busy() {
-                let _ = self.store.request_control(&latest.run_id, action, &reason);
+        if self.is_busy() {
+            let active_id = self
+                .active_task
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|task| !task.handle.is_finished())
+                .map(|task| task.run_id.clone());
+            if let Some(latest) = self.store.latest_run()?.filter(|run| {
+                active_id.as_ref().is_none_or(|id| id == &run.run_id)
+                    && matches!(
+                        run.status.as_str(),
+                        "starting" | "running" | "paused" | "stopping"
+                    )
+            }) {
+                self.store
+                    .request_control(&latest.run_id, action, &reason)?;
+            } else if action != "stop" {
+                return Err(KuraError::Config("任务正在启动或收尾，请稍后再试".into()));
             }
+        } else if action != "stop" {
+            return Err(KuraError::Config("没有运行中的任务".into()));
         }
         if action == "stop" {
             if let Some(active) = self.active_task.lock().unwrap().as_ref() {
@@ -768,8 +874,11 @@ impl KuraService {
         let replies = self.replies.clone();
         let events = self.events.clone();
         let app_ver = self.app_version.clone();
+        // The UI needs the terminal state, including any draft and receipt.
+        // Keep the task registered so that shutdown and stop can still cancel it.
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
-            let res: Result<(), KuraError> = async {
+            let res: Result<crate::replies::ReplyState, KuraError> = async {
                 let _lock = task_lock(&dir)
                     .map_err(|_| KuraError::Config("已有任务正在运行".into()))?;
                 store.recover()?;
@@ -790,10 +899,10 @@ impl KuraService {
                     )
                     .await?;
                 store.finish_run(&task_run_id, "completed", &state.note)?;
-                Ok(())
+                Ok(state)
             }
             .await;
-            if let Err(err) = res {
+            if let Err(err) = &res {
                 let note = clean_error_text(&err.to_string());
                 let status = if err.is_stop() {
                     "stopped"
@@ -803,13 +912,19 @@ impl KuraService {
                 let _ = store.finish_run(&task_run_id, status, &note);
                 events.log(Some(&task_run_id), "WARNING", "reply_error", None, note);
             }
+            let _ = tx.send(res);
         });
         *self.active_task.lock().unwrap() = Some(ActiveTask {
             run_id: run_id.clone(),
             cancel,
             handle,
         });
-        Ok(json!({ "runId": run_id }))
+        let state = rx.await.map_err(|_| {
+            KuraError::NeedsAttention("回复任务中断，请核对对话，未自动重试".into())
+        })??;
+        let mut value = serde_json::to_value(state).map_err(|e| KuraError::Storage(e.to_string()))?;
+        value["runId"] = json!(run_id);
+        Ok(value)
     }
 
     pub async fn resolve_reply(&self, params: Value) -> Result<Value, KuraError> {
@@ -831,10 +946,143 @@ impl KuraService {
         Ok(self.snapshot())
     }
 
+    /// Process one explicitly selected, already confirmed job. This never
+    /// searches for substitute recipients and never starts a polling loop.
+    pub async fn check_job_reply(
+        &self,
+        id: &str,
+        send: bool,
+        independent_quota: bool,
+    ) -> Result<Value, KuraError> {
+        self.ensure_not_scheduled()?;
+        if self.is_busy() || self.is_monitor_enabled() {
+            return Err(KuraError::Config("请先结束当前账号的任务再检查回复".into()));
+        }
+        let cfg = self.config();
+        if !cfg.platform.supports_auto_reply() {
+            return Err(KuraError::Config(reply_unsupported(cfg.platform)));
+        }
+        let mut cfg = cfg;
+        cfg.auto_reply.independent_quota = independent_quota;
+        cfg.auto_reply.ask_only = true;
+        let job = self.store.reply_job(id)?;
+        if job.platform != cfg.platform
+            || !matches!(
+                self.store.blocked(id)?.as_deref(),
+                Some("sent" | "resume_sent")
+            )
+        {
+            return Err(KuraError::Config(
+                "单次自动回复仅处理本账号已确认投递的职位".into(),
+            ));
+        }
+        let (browser, adapter) = self.require_browser_adapter(cfg.platform)?;
+        let run_id = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task_id = run_id.clone();
+        let svc = self.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let result: Result<Value, KuraError> = async {
+                let _lock = task_lock(&svc.directory)
+                    .map_err(|_| KuraError::Config("当前账号有其他任务正在运行".into()))?;
+                svc.store.recover()?;
+                svc.store
+                    .start_run(&task_id, if send { "reply_auto" } else { "reply_scan" })?;
+                svc.store
+                    .save_run_config(&task_id, &cfg, &svc.app_version)?;
+                let control = Controller::new(
+                    Arc::new(StorageBackend::new(svc.store.clone())),
+                    task_id.clone(),
+                    None,
+                    None,
+                    task_cancel,
+                );
+                let page = browser.new_page(cfg.platform).await?;
+                let checked = async {
+                    adapter
+                        .ensure_logged_in(page.as_ref(), cfg.browser.login_timeout_seconds)
+                        .await?;
+                    page.report_authenticated();
+                    svc.auto_replies.clear_layout_skips();
+                    let summary = svc
+                        .auto_replies
+                        .cycle_for(
+                            &cfg,
+                            adapter.as_ref(),
+                            page.as_ref(),
+                            &control,
+                            &task_id,
+                            !send,
+                            Some(&job),
+                        )
+                        .await;
+                    let status = if summary.status == "completed" {
+                        "ready"
+                    } else {
+                        &summary.status
+                    };
+                    svc.auto_replies
+                        .set_status(false, cfg.platform, status, &summary.note, None);
+                    Ok(
+                        json!({"runId":task_id,"status":summary.status,"scanned":summary.scanned,
+                        "pending":summary.matched,"attempts":summary.attempts,"sent":summary.sent,
+                        "skipped":summary.skipped,"errors":summary.errors,"note":summary.note}),
+                    )
+                }
+                .await;
+                if checked
+                    .as_ref()
+                    .is_ok_and(|r: &Value| r["status"] == "completed")
+                {
+                    let _ = page.close().await;
+                }
+                checked
+            }
+            .await;
+            if let Err(err) = &result {
+                let note = err.clean_message();
+                let _ = svc.store.finish_run(
+                    &task_id,
+                    if err.is_stop() {
+                        "stopped"
+                    } else {
+                        "needs_attention"
+                    },
+                    &note,
+                );
+                svc.auto_replies
+                    .set_status(false, cfg.platform, "needs_attention", &note, None);
+            }
+            let _ = tx.send(result);
+        });
+        *self.active_task.lock().unwrap() = Some(ActiveTask {
+            run_id,
+            cancel,
+            handle,
+        });
+        rx.await
+            .map_err(|_| KuraError::NeedsAttention("检查中断，未自动重试".into()))?
+    }
+
     pub async fn auto_reply_action(&self, params: Value) -> Result<Value, KuraError> {
         let action = params.get("action").and_then(Value::as_str).unwrap_or("");
         if action == "status" {
             return Ok(self.snapshot()["autoReply"].clone());
+        }
+        if matches!(action, "check_job" | "reply_job") {
+            let job_id = params
+                .get("jobId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return self
+                .check_job_reply(
+                    job_id,
+                    action == "reply_job",
+                    params["independentQuota"].as_bool().unwrap_or(false),
+                )
+                .await;
         }
         if action == "disable" {
             self.stop_monitor();
@@ -844,6 +1092,11 @@ impl KuraService {
         let cfg = self.config();
         if !cfg.platform.supports_auto_reply() {
             return Err(KuraError::Config(reply_unsupported(cfg.platform)));
+        }
+        if cfg.platform == Platform::Zhaopin {
+            return Err(KuraError::Config(
+                "智联请从已确认投递的职位进入单个会话，不支持全收件箱扫描".into(),
+            ));
         }
         match action {
             "enable" => {
@@ -1021,13 +1274,23 @@ impl KuraService {
     pub async fn schedule_action(&self, params: Value) -> Result<Value, KuraError> {
         let action = params.get("action").and_then(Value::as_str).unwrap_or("");
         match action {
-            "enable" | "resume" => {
-                let cfg = self.config();
-                let has_profile = self
-                    .effective_resume_document()
-                    .and_then(|d| d.profile)
-                    .is_some();
+            "check" | "enable" | "resume" => {
+                let mut cfg = self.config();
+                if let Some(expected) = params.get("expectedBatches") {
+                    if expected != &json!(cfg.schedule.batches) {
+                        return Err(KuraError::Config(
+                            "排程已变化，请重新打开账号配置后确认".into(),
+                        ));
+                    }
+                }
+                let doc = self.effective_resume_document();
+                let has_profile = doc.as_ref().and_then(|d| d.profile.as_ref()).is_some();
                 validate_schedule_config(&cfg, has_profile)?;
+                kura_ai::matching::bind_resume_terms(&mut cfg, doc.as_ref())?;
+                validate_targets(&cfg)?;
+                if action == "check" {
+                    return Ok(json!({"valid":true}));
+                }
                 if action == "enable" {
                     self.scheduler.enable(&cfg)?;
                 } else {
@@ -1050,7 +1313,17 @@ impl KuraService {
                     .get("batches")
                     .cloned()
                     .ok_or_else(|| KuraError::Config("缺少 batches 字段".into()))?;
-                let mut val = serde_json::to_value(self.config()).unwrap();
+                let config = self.config();
+                if self.is_busy() || self.is_monitor_enabled() {
+                    return Err(KuraError::Config("请先停止当前任务再保存排程".into()));
+                }
+                if batches.as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|b| b["platform"] != config.platform.as_str())
+                }) {
+                    return Err(KuraError::Config("排程只支持当前账号所属的平台".into()));
+                }
+                let mut val = serde_json::to_value(config).unwrap();
                 val["schedule"] = json!({ "batches": batches });
                 let _ = self.save_config_inner(val, true)?;
             }
@@ -1165,7 +1438,13 @@ impl KuraService {
     }
 
     pub async fn resume_action(&self, params: Value) -> Result<Value, KuraError> {
-        let action = params.get("action").and_then(Value::as_str).unwrap_or("status");
+        let action = params
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        if action == "cancelAnalysis" {
+            return Ok(json!({"cancelled":self.analysis.cancel()}));
+        }
         if action == "status" {
             let snap = self.resume.lock().unwrap().snapshot();
             return serde_json::to_value(snap).map_err(|e| KuraError::Storage(e.to_string()));
@@ -1233,10 +1512,11 @@ impl KuraService {
                     ),
                     _ => None,
                 };
-                let snap = self
-                    .resume
-                    .lock()
-                    .unwrap()
+                let mut resume = self.resume.lock().unwrap();
+                if let Some(rev) = params.get("revision").and_then(Value::as_str) {
+                    resume.check_revision(rev).map_err(|e| KuraError::Config(e.to_string()))?;
+                }
+                let snap = resume
                     .save_all(text, profile)
                     .map_err(|e| KuraError::Config(e.to_string()))?;
                 if let Some(rev) = snap
@@ -1306,8 +1586,10 @@ impl KuraService {
                 }
                 let cfg = self.config();
                 let run_id = Uuid::new_v4().simple().to_string()[..12].to_string();
-                let req_id = Uuid::new_v4().simple().to_string();
-                let _ = self.store.start_run(&run_id, "resume_analyze");
+                let lease = self.analysis.begin()?;
+                let _lock = task_lock(&self.directory)
+                    .map_err(|_| KuraError::Config("当前账号已有任务，请稍后分析简历".into()))?;
+                self.store.start_run(&run_id, "resume_analyze")?;
                 let _ = self.store.record_event(
                     Some(&run_id),
                     "INFO",
@@ -1315,20 +1597,24 @@ impl KuraService {
                     &format!("开始分析简历 · {}", cfg.llm.model),
                     None,
                 );
-                let parsed = self
-                    .llm
-                    .analyze_resume(&cfg.llm, &text, &req_id)
+                let snap = lease
+                    .analyze(self.llm.as_ref(), &cfg.llm, &text)
                     .await
+                    .and_then(|profile| {
+                        self.resume
+                            .lock()
+                            .unwrap()
+                            .apply_analysis(profile, &cfg.llm.model, &revision)
+                            .map_err(|e| KuraError::Config(e.to_string()))
+                    })
                     .inspect_err(|err| {
-                        let _ = self.store.finish_run(&run_id, "failed", &clean_error_text(&err.to_string()));
+                        let status = if err.is_stop() { "stopped" } else { "failed" };
+                        let _ = self.store.finish_run(
+                            &run_id,
+                            status,
+                            &clean_error_text(&err.to_string()),
+                        );
                     })?;
-                let ai_profile = from_types_profile(&parsed)?;
-                let snap = self
-                    .resume
-                    .lock()
-                    .unwrap()
-                    .apply_analysis(ai_profile, &cfg.llm.model, &revision)
-                    .map_err(|e| KuraError::Config(e.to_string()))?;
                 let _ = self.store.finish_run(&run_id, "completed", "简历特点已保存至本机");
                 self.events.resume_updated(&revision);
                 serde_json::to_value(snap).map_err(|e| KuraError::Storage(e.to_string()))
@@ -1426,13 +1712,14 @@ impl KuraService {
     ) -> Result<kura_storage::store::RunRecord, KuraError> {
         let mut cfg = self.config();
         if let Some(mj) = max_jobs {
-            cfg.search.max_jobs = Some(mj);
+            cfg.search.max_jobs = Some(mj.min(cfg.search.max_jobs.unwrap_or(mj)));
         }
         if let Some(ms) = max_sends {
-            cfg.run.max_sends = ms;
+            cfg.run.max_sends = ms.min(cfg.run.max_sends);
         }
+        cfg.validate()?;
         let (browser, adapter) = self.require_browser_adapter(cfg.platform)?;
-        let resume_doc = self.resume.lock().unwrap().document.clone();
+        let resume_doc = self.effective_resume_document();
         let opts = RunOptions {
             mode,
             resume: resume_doc,
@@ -1461,10 +1748,19 @@ impl KuraService {
         }
         let active = self.active_task.lock().unwrap().take();
         if let Some(active) = active {
-            let _ = self
-                .store
-                .request_control(&active.run_id, "stop", "应用退出，停止当前任务");
-            active.cancel.cancel();
+            if !active.handle.is_finished()
+                && self
+                    .store
+                    .run(&active.run_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| matches!(r.status.as_str(), "running" | "paused" | "starting"))
+            {
+                let _ =
+                    self.store
+                        .request_control(&active.run_id, "stop", "应用退出，停止当前任务");
+                active.cancel.cancel();
+            }
             let _ = active.handle.await;
         }
     }
@@ -1520,18 +1816,27 @@ pub(crate) async fn handle_llm_action(
         }
         "remove_key" => Ok(llm_key_status_json(&keys.remove_key())),
         "test_models" => {
-            let mut cfg = get_cfg().llm;
-            if let Some(v) = pick("baseUrl", "base_url").filter(|v| v.is_string()) {
+            let mut config = get_cfg();
+            let cfg = &mut config.llm;
+            if let Some(v) = pick("baseUrl", "base_url") {
                 cfg.base_url = opt_trimmed(v);
             }
-            if let Some(v) = pick("apiKeyEnv", "api_key_env").filter(|v| v.is_string()) {
+            if let Some(v) = pick("apiKeyEnv", "api_key_env") {
                 cfg.api_key_env = opt_trimmed(v);
             }
             if let Some(provider) = params.get("provider").and_then(Value::as_str) {
                 cfg.provider = provider.trim().to_string();
             }
             let req_id = Uuid::new_v4().simple().to_string();
-            let models = llm.test_models(&cfg, &req_id).await?;
+            config.validate()?;
+            // A connection test must never replace the key used by active accounts.
+            let models = if let Some(value) = pick("apiKey", "api_key").and_then(opt_trimmed) {
+                let draft = KeyStore::validate_api_key(&value)?;
+                let probe = OpenAiCompatClient::new(keys.clone().with_override_key(Some(draft)))?;
+                probe.test_models(&config.llm, &req_id).await?
+            } else {
+                llm.test_models(&config.llm, &req_id).await?
+            };
             Ok(json!({ "models": models }))
         }
         "save_settings" => {
@@ -1555,11 +1860,24 @@ pub(crate) async fn handle_llm_action(
             if let Some(v) = params.get("temperature").and_then(Value::as_f64) {
                 llm_cfg.temperature = v;
             }
-            if let Some(v) = pick("contextMessages", "context_messages").and_then(Value::as_u64) {
-                llm_cfg.context_messages = v as u32;
+            if let Some(v) = pick("contextMessages", "context_messages") {
+                llm_cfg.context_messages = v.as_u64().and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| (2..=50).contains(n))
+                    .ok_or_else(|| KuraError::Config("上下文条数请填写 2 至 50 的整数".into()))?;
             }
             full["llm"] = serde_json::to_value(llm_cfg).unwrap();
+            let key = pick("apiKey", "api_key")
+                .and_then(opt_trimmed)
+                .map(|raw| KeyStore::validate_api_key(&raw))
+                .transpose()?;
             let saved = save_full(full)?;
+            if let Some(key) = key {
+                keys.save_key(&key).map_err(|_| {
+                    KuraError::Config(
+                        "模型配置已保存，但新密钥未能保存，请检查本机凭据存储后重试".into(),
+                    )
+                })?;
+            }
             Ok(llm_full_status_json(keys, &saved.llm))
         }
         _ => Err(KuraError::Config("无效的 AI 设置操作".into())),

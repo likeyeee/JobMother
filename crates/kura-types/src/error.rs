@@ -141,6 +141,9 @@ pub struct SendResult {
     pub note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Account-local key for a read-only conversation recheck. Never export in events.
+    #[serde(skip)]
+    pub conversation_id: Option<String>,
 }
 
 impl SendResult {
@@ -149,6 +152,7 @@ impl SendResult {
             status,
             note: note.into(),
             message,
+            conversation_id: None,
         }
     }
 }

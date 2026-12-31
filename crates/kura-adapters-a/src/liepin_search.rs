@@ -49,11 +49,7 @@ pub const TRACKING_FIELDS: &[&str] = &[
     "sfrom",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchJobRef {
-    pub id: String,
-    pub kind: String,
-}
+pub use kura_browser::captures::LiepinJobRef as SearchJobRef;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedSearchRequest {
@@ -482,6 +478,12 @@ pub fn parse_search_response(
         public.push(SearchJobRef {
             id: job_id,
             kind: job_kind,
+            url: String::new(),
+            title: String::new(),
+            company: String::new(),
+            company_id: String::new(),
+            location: String::new(),
+            salary: String::new(),
         });
     }
 
@@ -548,10 +550,7 @@ pub fn validate_capture_state(raw: &Value) -> Option<CaptureReadState> {
                 if !is_valid_job_id_str(id) || (kind != "1" && kind != "2") {
                     return None;
                 }
-                jobs.push(SearchJobRef {
-                    id: id.to_string(),
-                    kind: kind.to_string(),
-                });
+                jobs.push(serde_json::from_value::<SearchJobRef>(jv.clone()).ok()?);
             }
             let q_obj = ro.get("query")?.as_object()?;
             let mut query = BTreeMap::new();

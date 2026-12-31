@@ -39,7 +39,7 @@ const STATUS_LABELS = {
   sent: "已送达",
   contacted: "已建立沟通",
   resume_sent: "简历已投递",
-  partial: "待核对",
+  partial: "部分完成",
   unknown: "待核对",
   sending: "发送中",
   not_sent: "未发送",
@@ -59,9 +59,12 @@ const STATUS_LABELS = {
 };
 
 const PLATFORM_STATUS_OVERRIDES = {
-  job51: { contacted: "此前已投递" },
-  job58: { contacted: "此前已投递" },
-  yupao: { contacted: "此前已沟通" },
+  job51: { sent: "简历已投递", contacted: "此前已投递" },
+  job58: { sent: "简历已投递", contacted: "此前已投递" },
+  zhaopin: { sent: "简历已投递", contacted: "此前已投递" },
+  yupao: { sent: "招呼已送达", contacted: "已建立沟通" },
+  boss: { sent: "招呼已送达" },
+  liepin: { sent: "招呼已送达" },
 };
 
 export function statusLabel(value, platform) {

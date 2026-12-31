@@ -344,7 +344,10 @@ pub fn login_state_js(platform: &str, profile_selector: Option<&str>) -> Option<
   const { hostname, pathname } = location;
   if (location.protocol !== 'https:') return 'unknown';
   if (hostname === 'passport.58.com') return pathname.startsWith('/login') ? 'signed-out' : 'unknown';
-  if (hostname === 'callback.58.com') return 'verification';
+  if (hostname === 'callback.58.com') {
+    const notice = String(document.body?.innerText || '').slice(0, 2000).replace(/\s+/g, '');
+    return notice.includes('疑似使用网页抓取工具') ? 'restricted' : 'verification';
+  }
   const visible = (e) => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible';
   if ([...document.querySelectorAll('iframe[src*="captcha"], iframe[src*="verify"], .geetest_panel, .nc_wrapper')].some(visible)) return 'verification';
   const bar = document.querySelector('#commonTopbar');
@@ -378,6 +381,7 @@ pub fn login_state_js(platform: &str, profile_selector: Option<&str>) -> Option<
             r#"(() => {
   const { hostname, pathname } = location;
   if (location.protocol !== 'https:') return 'unknown';
+  if (hostname === 'safe.liepin.com') return 'verification';
   if (hostname === 'passport.liepin.com' || pathname.startsWith('/login')) return 'signed-out';
   if (!['www.liepin.com', 'c.liepin.com'].includes(hostname)) return 'unknown';
   const visible = (sel) => [...document.querySelectorAll(sel)].filter((e) => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');

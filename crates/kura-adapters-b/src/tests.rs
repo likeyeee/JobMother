@@ -584,6 +584,14 @@ fn yupao_free_chat_only_phone_guard_and_inbox() {
     assert_eq!(ok_out.conversation, "11_1_22_2");
     assert_eq!(peer_of("11_1_22_2"), "11_1");
 
+    // A pre-existing conversation cannot prove an optional attachment.
+    assert!(contact_outcome(&ok_ev, "99", true, false).is_none());
+    assert_eq!(
+        contact_outcome(&ok_ev, "99", true, true).unwrap().status,
+        "unknown"
+    );
+    assert!(contact_outcome(&ok_ev, "100", false, false).is_none());
+
     // 300-char & phone guards
     assert!(yupao_text_problem(&"a".repeat(301), None).contains("300"));
     assert!(yupao_text_problem("我电话13800138000", None).contains("手机号"));

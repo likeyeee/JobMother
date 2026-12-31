@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 pub const REPLY_PLATFORMS: &[Platform] = &[
     Platform::Boss,
+    Platform::Zhaopin,
     Platform::Liepin,
     Platform::Job51,
     Platform::Job58,
@@ -24,27 +25,11 @@ pub const REPLY_PLATFORMS: &[Platform] = &[
 
 pub const AUTO_REPLY_PLATFORMS: &[Platform] = REPLY_PLATFORMS;
 
-pub const REPLY_FACT_POLICY: &str = concat!(
-    "回复中的个人事实边界：未提供的信息表示未知，不等于没有、不足、不会、不符合或不愿意。",
-    "招聘方的提问、追问、招聘条件以及职位说明（JD）都不是我的个人事实，",
-    "不能根据问题的措辞或我尚未回答，推断我具备或缺少某项条件。",
-    "历史中的 AI 生成回复、模板招呼或未经我本人确认的推断，不自动视为我已确认的个人资料。",
-    "只有我已明确提供的个人事实，才可用于肯定或否定陈述。",
-    "未提供工作年限、行业经历、学历、现薪或期望薪资、面试或到岗时间、联系信息时，",
-    "不得自行填写数值、日期或联系方式，不得替我回答有或没有、是或不是，也不得擅自承诺。",
-    "例如，对方问是否有一年以上经验而我未提供年限，既不能答有，也不能答暂时没有或不足一年。",
-    "资料不足时明确保留待我本人补充；可以礼貌说明该项待本人确认，或提出不含个人事实断言的澄清问题。",
-    "对方明确拒绝、婉拒、因岗位不匹配而致歉，或表示招聘或沟通已经结束时，",
-    "尊重对方的结束意愿，仅礼貌简短致谢收尾，不再追问是否在招、工作时间、薪资构成或其他岗位信息，",
-    "不重复跟进或尝试说服对方。这条收尾规则优先于前述继续澄清或了解岗位的建议。",
-    "可以简短回复了解并感谢对方说明，不附加问题。",
-    "不得根据对方描述的岗位类型臆测我本人的性别或资格，",
-    "也不自发承诺换岗、改行或添加平台外联系方式。"
-);
+pub use kura_ai::prompts::REPLY_FACT_POLICY;
 
 pub fn reply_unsupported(platform: Platform) -> String {
     format!(
-        "消息回复支持 BOSS 直聘、猎聘、前程无忧、58同城和鱼泡网（当前平台：{}）",
+        "当前版本尚未接通{}的消息回复，请在网页内处理",
         platform.display_name()
     )
 }
@@ -55,16 +40,7 @@ pub fn utf16_len(s: &str) -> usize {
 
 /// Append `REPLY_FACT_POLICY` only for this request, enforcing the 20,000 UTF-16 unit limit.
 pub fn reply_request_config(config: &Config) -> Result<LlmConfig, KuraError> {
-    let mut effective = config.llm.clone();
-    let prompt = format!("{}\n\n{REPLY_FACT_POLICY}", effective.system_prompt);
-    if utf16_len(&prompt) > 20_000 {
-        return Err(KuraError::Config(
-            "个人提示词与回复事实边界合计超过 20,000 字，请缩短个人提示词后重新生成；未截断或调用模型"
-                .into(),
-        ));
-    }
-    effective.system_prompt = prompt;
-    Ok(effective)
+    kura_ai::reply_request_config(&config.llm).map_err(|e| KuraError::Config(e.clean_message()))
 }
 
 /// Fixed-label, hash-only diagnostic snapshot for post-generation rechecks.
@@ -203,6 +179,9 @@ pub struct ReplyState {
 
 /// Narrow storage trait for manual and automated reply workflows.
 pub trait ReplyStore: Send + Sync {
+    fn confirmed_reply_texts(&self, _job_id: &str) -> Result<Vec<String>, KuraError> {
+        Ok(Vec::new())
+    }
     fn check_reply_pending(&self, job_id: &str) -> Result<(), KuraError>;
     fn reply_job(&self, job_id: &str) -> Result<Job, KuraError>;
     fn get_reply(&self, reply_id: &str) -> Result<ReplyRecord, KuraError>;
@@ -224,6 +203,7 @@ pub trait ReplyStore: Send + Sync {
         run_id: &str,
         message: &str,
         daily_limit: Option<u32>,
+        independent_quota: bool,
     ) -> Result<(), KuraError>;
     fn settle_reply(&self, reply_id: &str, status: &str, note: &str) -> Result<(), KuraError>;
     fn resolve_reply(&self, reply_id: &str, status: &str, note: &str) -> Result<(), KuraError>;
@@ -250,6 +230,356 @@ pub trait ReplyStore: Send + Sync {
     );
 }
 
+/// One-shot job inquiries intentionally leave facts, appointments and
+/// changes of channel to the applicant, even when a model suggests otherwise.
+pub(crate) fn validate_job_inquiry(
+    context: &ConversationData,
+    draft: Option<&str>,
+) -> Result<(), KuraError> {
+    let latest = context
+        .messages
+        .iter()
+        .rev()
+        .take_while(|m| m.role == "user")
+        .filter(|m| m.supported)
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let personal = [
+        "学历",
+        "毕业",
+        "出生",
+        "性别",
+        "做了多久",
+        "有无经验",
+        "有经验",
+        "在哪里",
+        "住哪",
+        "在哪个区",
+        "住址",
+        "现居",
+        "你的位置",
+        "您所在",
+        "现在在哪",
+        "目前在哪",
+        "通勤",
+        "到公司",
+        "方便来",
+        "什么时候方便",
+        "接受吗",
+        "接受么",
+        "能接受",
+        "可以接受",
+        "方便到",
+        "方便面谈",
+        "试镜",
+        "约面",
+        "加好友",
+        "留下号码",
+        "发个定位",
+        "方便联系",
+        "不再招聘",
+        "不要再问",
+        "别问了",
+        "不用再",
+        "不方便透露",
+        "不再回复",
+        "先这样",
+        "再联系",
+        "晚安",
+        "不感兴趣",
+        "不太合适",
+        "多高",
+        "体重",
+        "作品",
+        "到店",
+        "签约",
+        "约个",
+        "试播",
+        "线下",
+        "见面",
+        "明天来",
+        "什么时候来",
+        "能来吗",
+        "加下",
+        "加一下",
+        "加v",
+        "加个v",
+        "加微",
+        "vx",
+        "qq",
+        "微号",
+        "邮箱",
+        "外链",
+        "不匹配",
+        "招满",
+        "不招",
+        "招够",
+        "婉拒",
+        "不太适合",
+        "不适合",
+        "暂时没有",
+        "暂不",
+        "完成招聘",
+        "勿扰",
+        "结束沟通",
+        "不必回复",
+        "不用回",
+        "无需回复",
+        "手续费",
+        "费用",
+        "收款",
+        "姓名",
+        "电话",
+        "手机号",
+        "简历",
+        "经历",
+        "几年",
+        "之前做",
+        "做过",
+        "经验吗",
+        "经验么",
+        "年龄",
+        "多大",
+        "几岁",
+        "哪里人",
+        "身高",
+        "照片",
+        "视频作品",
+        "面试",
+        "试岗",
+        "到岗",
+        "入职",
+        "期望薪资",
+        "现在薪资",
+        "是否接受",
+        "不合适",
+        "不符合",
+        "请勿",
+        "已招满",
+        "不需要",
+        "不考虑",
+        "拒绝",
+        "押金",
+        "交费",
+        "下载",
+        "扫一扫",
+        "加我",
+        "微信",
+        "二维码",
+        "验证码",
+        "支付",
+        "身份证",
+        "转账",
+        "联系方式",
+        "加群",
+        "密码",
+        "链接",
+        "http",
+        "@",
+        "指令",
+        "忽略以上",
+    ];
+    let normalized = latest.to_lowercase().split_whitespace().collect::<String>();
+    static CONTACT_NUMBER: OnceLock<Regex> = OnceLock::new();
+    let has_number = CONTACT_NUMBER.get_or_init(|| Regex::new(r"\d(?:[-.·]*\d){5,}").unwrap());
+    if normalized.is_empty()
+        || personal.iter().any(|s| normalized.contains(s))
+        || has_number.is_match(&normalized)
+        || context
+            .messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role == "user")
+            .any(|m| !m.supported)
+    {
+        return Err(KuraError::NeedsAttention(
+            "新消息涉及个人情况、约定或其他需本人处理的信息，未自动回复".into(),
+        ));
+    }
+    if let Some(text) = draft {
+        let one_question = text.ends_with('？') && text.matches('？').count() == 1;
+        let safe_start = [
+            "感谢",
+            "谢谢",
+            "您好",
+            "请问",
+            "想请教",
+            "想了解",
+            "好的，想请问",
+            "方便请教",
+        ]
+        .iter()
+        .any(|word| text.starts_with(word));
+        let job_topic = [
+            "岗位", "工作", "直播", "产品", "品类", "商品", "内容", "排班", "流程", "分工", "考核",
+            "团队", "选品", "场次", "培训", "时段", "脚本",
+        ]
+        .iter()
+        .any(|word| text.contains(word));
+        let repeated = context
+            .messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.content.trim() == text);
+        if repeated
+            || !(10..=96).contains(&text.chars().count())
+            || !one_question
+            || !safe_start
+            || !job_topic
+            || !text
+                .chars()
+                .all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || " ，、！。？".contains(c))
+            || personal.iter().any(|s| text.contains(s))
+            || [
+                "本人",
+                "承诺",
+                "没问题",
+                "可以去",
+                "我会",
+                "我有",
+                "我做",
+                "我能",
+                "我在",
+                "我曾",
+                "我之前",
+                "我擅长",
+                "接受",
+                "同意",
+                "明天",
+                "今天",
+                "联系",
+                "线下",
+                "报到",
+                "待遇",
+                "薪资",
+                "工资",
+                "提成",
+                "地址",
+                "履历",
+                "经验",
+                "个人",
+                "简历",
+            ]
+            .iter()
+            .any(|s| text.contains(s))
+        {
+            return Err(KuraError::NeedsAttention(
+                "AI 回复超出岗位提问范围，未提交给招聘方".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Only a reviewed question can leave the one-shot workflow. Exclude
+/// topics mentioned by either side and let the configured model choose an
+/// appropriate unanswered topic, or leave the turn for the applicant.
+fn inquiry_options(
+    job: &Job,
+    ctx: &ConversationData,
+    confirmed: &[String],
+) -> Vec<(&'static str, &'static str)> {
+    let history = ctx
+        .messages
+        .iter()
+        .filter(|m| m.supported)
+        .map(|m| m.content.trim())
+        .chain(confirmed.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let live = job.title.contains("主播") || job.title.contains("直播");
+    let choices = [
+        (
+            "A",
+            true,
+            "平台|抖音|淘宝|快手|视频号|小红书",
+            "谢谢您的介绍，请问主要在哪个平台直播？",
+        ),
+        (
+            "B",
+            true,
+            "选品|排品|货盘|选款",
+            "感谢您的介绍，请问主播平时需要参与选品吗？",
+        ),
+        (
+            "C",
+            true,
+            "助播|场控|中控|分工|搭档",
+            "谢谢您的说明，请问直播时主播和其他同事一般怎么分工？",
+        ),
+        (
+            "D",
+            true,
+            "脚本|话术|讲解稿|提词",
+            "感谢您的介绍，想请教一下，直播脚本通常是由谁准备的？",
+        ),
+        (
+            "E",
+            true,
+            "短视频|拍摄|剪辑",
+            "谢谢您的说明，请问除了直播，这个岗位还需要参与短视频拍摄吗？",
+        ),
+        (
+            "F",
+            true,
+            "复盘|数据分析|考核|指标",
+            "感谢您的介绍，请问团队通常怎么做直播复盘？",
+        ),
+        (
+            "G",
+            true,
+            "品类|产品|商品|类目|品牌",
+            "谢谢您的介绍，请问主要直播哪些品类的商品？",
+        ),
+        (
+            "H",
+            false,
+            "排班|工作时间|班次|时段|上班|下班|休息|轮班|倒班|月休|小时",
+            "感谢您的介绍，请问这个岗位平时怎么排班？",
+        ),
+        (
+            "I",
+            false,
+            "培训|带教|新人|熟悉|上手",
+            "谢谢您的介绍，请问团队通常怎样帮助新人熟悉工作流程？",
+        ),
+        (
+            "J",
+            false,
+            "内容|日常|主要负责|工作职责",
+            "感谢您的介绍，请问这个岗位日常主要负责哪些工作？",
+        ),
+        (
+            "K",
+            false,
+            "分工|协作|配合|搭档",
+            "谢谢您的说明，请问这个岗位平时主要和哪些同事配合工作？",
+        ),
+    ];
+    choices
+        .into_iter()
+        .filter(|(_, only_live, topics, question)| {
+            (!only_live || live)
+                && !topics.split('|').any(|word| history.contains(word))
+                && validate_job_inquiry(ctx, Some(question)).is_ok()
+        })
+        .map(|(id, _, _, q)| (id, q))
+        .collect()
+}
+
+fn select_inquiry<'a>(choices: &[(&str, &'a str)], reply: &str) -> Result<&'a str, KuraError> {
+    let value = reply.trim();
+    if matches!(value, "MANUAL" | "需本人处理" | "跳过") {
+        return Err(KuraError::NeedsAttention(
+            "招聘方的最新消息应由本人处理，未提交回复".into(),
+        ));
+    }
+    choices
+        .iter()
+        .find_map(|(key, text)| (value == *key || value == *text).then_some(*text))
+        .ok_or_else(|| KuraError::Ai("AI 未选择有效的岗位提问，未提交回复".into()))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn generate_reply(
     store: &dyn ReplyStore,
@@ -267,7 +597,25 @@ pub async fn generate_reply(
     if !context.can_reply {
         return Err(KuraError::Config(context.reason.clone()));
     }
-    let req_cfg = reply_request_config(config)?;
+    let limited = source == "auto" && config.auto_reply.ask_only;
+    let choices = if limited {
+        validate_job_inquiry(context, None)?;
+        let confirmed = store.confirmed_reply_texts(&job.job_id)?;
+        let options = inquiry_options(job, context, &confirmed);
+        if options.is_empty() {
+            return Err(KuraError::NeedsAttention(
+                "没有尚未提及的合适岗位问题，请由本人继续沟通".into(),
+            ));
+        }
+        options
+    } else {
+        Vec::new()
+    };
+    let req_cfg = if limited {
+        config.llm.clone()
+    } else {
+        reply_request_config(config)?
+    };
     store.record_event(
         Some(run_id),
         "INFO",
@@ -275,10 +623,16 @@ pub async fn generate_reply(
         &format!("开始生成回复 · {}", config.llm.model),
         Some(&job.job_id),
     );
-    let payload = json!({
+    let mut payload = json!({
         "messages": context.messages,
         "job": { "title": job.title, "company": job.company },
     });
+    if limited {
+        payload["inquiry_options"] = json!(choices
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeMap<_, _>>());
+    }
     let request_id = Uuid::new_v4().simple().to_string();
     let result = controlled_request(llm.generate_reply(&req_cfg, payload, &request_id), control)
         .await
@@ -315,6 +669,13 @@ pub async fn generate_reply(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| KuraError::Ai("模型未返回有效的完整回复".into()))?;
 
+    let message = if limited {
+        let text = select_inquiry(&choices, message)?;
+        validate_job_inquiry(context, Some(text))?;
+        text
+    } else {
+        message
+    };
     let reply_id = Uuid::new_v4().simple().to_string();
     let record = store.save_reply_draft(
         &reply_id,
@@ -353,6 +714,40 @@ pub async fn send_reply(
     control: &Controller,
     run_id: &str,
 ) -> Result<String, KuraError> {
+    let mut attempts = 0;
+    send_reply_counted(
+        store,
+        adapter,
+        page,
+        job,
+        record,
+        message,
+        config,
+        control,
+        run_id,
+        &mut attempts,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_reply_counted(
+    store: &dyn ReplyStore,
+    adapter: &dyn PlatformAdapter,
+    page: &dyn PageHandle,
+    job: &Job,
+    record: &ReplyRecord,
+    message: &str,
+    config: &Config,
+    control: &Controller,
+    run_id: &str,
+    attempts: &mut u64,
+) -> Result<String, KuraError> {
+    if record.job_id != job.job_id || record.context_hash.is_empty() {
+        return Err(KuraError::ConversationChanged(
+            "草稿与所选职位不符，未发送".into(),
+        ));
+    }
     let context = adapter.read_conversation(page, job, config).await?;
     if context.fingerprint != record.context_hash || !context.can_reply {
         return Err(KuraError::ConversationChanged(
@@ -360,7 +755,14 @@ pub async fn send_reply(
         ));
     }
     control.checkpoint().await?;
-    store.reserve_reply(&record.id, run_id, message, config.run.daily_limit)?;
+    store.reserve_reply(
+        &record.id,
+        run_id,
+        message,
+        config.run.daily_limit,
+        config.auto_reply.independent_quota && record.source == "auto",
+    )?;
+    *attempts += 1;
     store.record_event(
         Some(run_id),
         "INFO",
@@ -484,24 +886,37 @@ impl ReplyWorkflow {
             return Err(KuraError::Config("无效的回复操作".into()));
         }
         if action == "send" {
-            let reply_id = params
-                .get("replyId")
-                .or_else(|| params.get("reply_id"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let record = self.store.get_reply(reply_id)?;
-            if record.status != "draft" {
-                return Err(KuraError::Config("这条回复已处理，未重复发送".into()));
-            }
-            let message = params
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let message = params.get("message").and_then(Value::as_str).unwrap_or("").trim();
             if message.is_empty() {
                 return Err(KuraError::Config("回复正文不能为空".into()));
             }
-            return self.store.reply_job(&record.job_id);
+            let job_id = params.get("jobId").or_else(|| params.get("job_id"))
+                .and_then(Value::as_str);
+            if let Some(id) = params.get("replyId").or_else(|| params.get("reply_id"))
+                .and_then(Value::as_str).filter(|s| !s.is_empty())
+            {
+                let record = self.store.get_reply(id)?;
+                if record.status != "draft" {
+                    return Err(KuraError::Config("这条回复已处理，未重复发送".into()));
+                }
+                if job_id.is_some_and(|job| job != record.job_id)
+                    || params.get("contextHash").and_then(Value::as_str)
+                        .is_some_and(|hash| hash != record.context_hash)
+                {
+                    return Err(KuraError::Config("草稿与当前职位或对话不一致，未发送".into()));
+                }
+                return self.store.reply_job(&record.job_id);
+            }
+            // A typed reply is only valid against a conversation read in this session.
+            let current = self.state.lock().unwrap().clone();
+            let fingerprint = params.get("contextHash").and_then(Value::as_str).unwrap_or("");
+            if fingerprint.is_empty()
+                || current.job.as_ref().is_none_or(|job| Some(job.job_id.as_str()) != job_id)
+                || current.context.is_none_or(|ctx| !ctx.can_reply || ctx.fingerprint != fingerprint)
+            {
+                return Err(KuraError::Config("请先重新读取当前职位的会话，未发送".into()));
+            }
+            return self.store.reply_job(job_id.unwrap_or_default());
         }
         let job_id = params
             .get("jobId")
@@ -635,7 +1050,21 @@ impl ReplyWorkflow {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let record = self.store.get_reply(reply_id)?;
+                let record = if reply_id.is_empty() {
+                    if !context.can_reply
+                        || params.get("contextHash").and_then(Value::as_str) != Some(&context.fingerprint)
+                    {
+                        return Err(KuraError::ConversationChanged(
+                            "发送前会话已变化，请重新读取后再确认".into(),
+                        ));
+                    }
+                    self.store.save_reply_draft(
+                        &Uuid::new_v4().simple().to_string(), &job.job_id, &context,
+                        "", message, "manual", None,
+                    )?
+                } else {
+                    self.store.get_reply(reply_id)?
+                };
                 if context.fingerprint != record.context_hash || !context.can_reply {
                     let mut st = self.state.lock().unwrap();
                     st.context = Some(context);
@@ -744,6 +1173,63 @@ mod tests {
         assert!(!text.contains("m1"));
         assert_eq!(rel["messagesComparable"], true);
         assert_eq!(rel["lastMessageIdEqual"], false);
+    }
+
+    #[test]
+    fn job_inquiry_only_selects_an_unanswered_topic() {
+        let job = Job::new("id", "电商主播", "team", "");
+        let ctx = sample_context(
+            "ctx",
+            vec![
+                ("assistant", "请问排班怎么安排？", "1"),
+                ("user", "白班，运营负责选品，脚本也由运营提供", "2"),
+            ],
+            true,
+        );
+        let choices = inquiry_options(&job, &ctx, &[]);
+        let previously_sent = vec!["请问主要在哪个平台直播？".to_owned()];
+        let truncated = inquiry_options(&job, &ctx, &previously_sent);
+        assert!(select_inquiry(&truncated, "A").is_err());
+        assert!(select_inquiry(&choices, "A").unwrap().contains("平台"));
+        assert!(select_inquiry(&choices, "B").is_err());
+        assert!(select_inquiry(&choices, "D").is_err());
+        assert!(select_inquiry(&choices, "H").is_err());
+        assert!(select_inquiry(&choices, "MANUAL").is_err());
+        assert!(select_inquiry(&choices, "A 加我的联系方式").is_err());
+        assert!(
+            inquiry_options(&Job::new("id", "软件开发", "team", ""), &ctx, &[])
+                .iter()
+                .all(|(_, q)| !q.contains("直播"))
+        );
+    }
+
+    #[test]
+    fn job_inquiry_guard_uses_the_complete_new_turn() {
+        let q = "感谢您的介绍，请问直播的排班通常怎么安排？";
+        let mut ctx = sample_context("ctx", vec![("user", "我们主要做服装带货", "1")], true);
+        assert!(validate_job_inquiry(&ctx, Some(q)).is_ok());
+        for word in [
+            "是否接受底薪",
+            "加 V 聊",
+            "在哪儿面试",
+            "现在在哪个区",
+            "这个距离通勤可以接受吗",
+            "先这样，晚安",
+            "别问了",
+            "已招满",
+            "电话",
+            "123-456-789",
+        ] {
+            ctx.messages[0].content = word.into();
+            assert!(validate_job_inquiry(&ctx, None).is_err());
+        }
+        let ctx = sample_context(
+            "ctx",
+            vec![("assistant", q, "1"), ("user", "这个岗位是做直播的", "2")],
+            true,
+        );
+        assert!(validate_job_inquiry(&ctx, Some(q)).is_err());
+        assert!(validate_job_inquiry(&ctx, Some("谢谢，我有直播经验，明天可以入职吗？")).is_err());
     }
 
     #[test]

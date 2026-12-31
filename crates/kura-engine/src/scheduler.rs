@@ -138,8 +138,9 @@ pub fn batch_config(config: &Config, batch: &ScheduleBatch) -> Config {
             result.message.job58_greeting = false;
         }
         Platform::Yupao => {
-            // Unattended yupao batches only free-chat; no text is typed into its chat page.
+            // Unattended yupao batches only initiate free chat.
             result.message.mode = MessageMode::Platform;
+            result.message.yupao_send_resume = false;
         }
         _ => {}
     }
@@ -149,14 +150,40 @@ pub fn batch_config(config: &Config, batch: &ScheduleBatch) -> Config {
     result
 }
 
+fn validate_schedule_owner(config: &Config) -> Result<(), KuraError> {
+    if !config.platform.supports_schedule()
+        || config
+            .schedule
+            .batches
+            .iter()
+            .any(|b| !b.platform.supports_schedule())
+    {
+        return Err(KuraError::Config(
+            "猎聘暂不支持定时排程，请在账号卡片中手动启动".into(),
+        ));
+    }
+    if config.schedule.batches.is_empty() {
+        return Err(KuraError::Config("请先添加至少一个挂机时间段".into()));
+    }
+    if config
+        .schedule
+        .batches
+        .iter()
+        .any(|b| b.platform != config.platform)
+    {
+        return Err(KuraError::Config(
+            "时间段平台与账号不符，请为本账号单独配置排程".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates scheduler eligibility rules before enabling or resuming.
 pub fn validate_schedule_config(
     config: &Config,
     has_analyzed_resume: bool,
 ) -> Result<(), KuraError> {
-    if config.schedule.batches.is_empty() {
-        return Err(KuraError::Config("请先添加至少一个挂机时间段".into()));
-    }
+    validate_schedule_owner(config)?;
     let mut validated = config.clone();
     validated.validate()?;
     let configs: Vec<Config> = config
@@ -166,11 +193,6 @@ pub fn validate_schedule_config(
         .map(|b| batch_config(config, b))
         .collect();
     for cfg in &configs {
-        if !cfg.platform.supports_schedule() {
-            return Err(KuraError::Config(
-                "猎聘暂不支持定时挂机，请在任务工作台手动启动".into(),
-            ));
-        }
         if cfg.search.city.trim() == "全国" {
             match cfg.platform {
                 Platform::Zhaopin => {
@@ -309,6 +331,17 @@ impl DeliveryScheduler {
         self.power.is_active()
     }
 
+    pub(crate) fn card_state(&self) -> (bool, bool, String, String, Option<f64>) {
+        let st = self.state.lock().unwrap();
+        (
+            st.enabled,
+            st.paused,
+            st.status.clone(),
+            st.note.clone(),
+            st.next_at,
+        )
+    }
+
     pub fn snapshot(&self) -> SchedulerSnapshot {
         let mut history = self.store.list_batches(None).unwrap_or_default();
         for row in &mut history {
@@ -402,9 +435,9 @@ impl DeliveryScheduler {
                 return Err(KuraError::Config("挂机正在停止，请稍后再开启".into()));
             }
         }
-        if config.schedule.batches.is_empty() {
-            return Err(KuraError::Config("请先添加至少一个挂机时间段".into()));
-        }
+        validate_schedule_owner(config)?;
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| KuraError::Config("当前线程未关联异步运行时，无法开启挂机".into()))?;
         if (self.busy)() {
             return Err(KuraError::Config(
                 "请先停止当前任务和自动回复，再开启挂机".into(),
@@ -428,8 +461,6 @@ impl DeliveryScheduler {
         );
         self.emit_changed();
 
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|_| KuraError::Config("当前线程未关联异步运行时，无法开启挂机".into()))?;
         let sched = self.clone();
         let join = handle.spawn(async move {
             sched.run_loop().await;
@@ -533,8 +564,13 @@ impl DeliveryScheduler {
         let now = (self.clock)();
         let now_ts = now.timestamp_millis() as f64 / 1000.0;
         let day = now.date_naive().to_string();
-        let done = self.store.claimed_ids_for_day(&day).unwrap_or_default();
-        let rest = self.store.max_rest_until().unwrap_or(0.0);
+        let (Ok(done), Ok(rest)) = (
+            self.store.claimed_ids_for_day(&day),
+            self.store.max_rest_until(),
+        ) else {
+            self.stop("读取历史批次或休息时间失败，已停止排程，请先检查记录", true);
+            return;
+        };
 
         let mut batches = config.schedule.batches.clone();
         batches.sort_by(|a, b| a.start.cmp(&b.start));
@@ -629,7 +665,11 @@ impl DeliveryScheduler {
         }
 
         if let Some(limit) = config.run.daily_limit {
-            if self.store.attempts_today().unwrap_or(0) >= limit as u64 {
+            let Ok(used) = self.store.attempts_today() else {
+                self.stop("无法核对今日投递次数，已停止排程", true);
+                return;
+            };
+            if used >= limit as u64 {
                 let _ = self.store.claim_batch(
                     &day,
                     &batch,
@@ -654,10 +694,21 @@ impl DeliveryScheduler {
             return;
         }
 
+        if self.guard().is_some() {
+            return;
+        }
+        if batch.platform != config.platform {
+            self.stop("时间段平台与账号不符，未启动批次", true);
+            return;
+        }
         let run_id = Uuid::new_v4().simple().to_string()[..12].to_string();
         match self.store.claim_batch(&day, &batch, Some(&run_id), None) {
             Ok(true) => {}
-            _ => return,
+            Ok(false) => return,
+            Err(_) => {
+                self.stop("无法登记排程批次，已停止排程，请先检查记录", true);
+                return;
+            }
         }
 
         {
@@ -735,7 +786,11 @@ impl DeliveryScheduler {
 
     async fn run_loop(&self) {
         while self.is_enabled() {
+            let before = self.card_state();
             self.tick().await;
+            if self.card_state() != before {
+                self.emit_changed();
+            }
             if self.is_enabled() {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
@@ -919,6 +974,27 @@ mod tests {
     }
 
     #[test]
+    fn yupao_schedule_never_inherits_an_interactive_resume_attachment() {
+        let mut cfg = Config {
+            platform: Platform::Yupao,
+            ..Config::default()
+        };
+        cfg.message.yupao_send_resume = true;
+        let batch = ScheduleBatch {
+            id: "fish".into(),
+            start: "10:00".into(),
+            end: "11:00".into(),
+            platform: Platform::Yupao,
+            quantity: 2,
+            rest_minutes: 1,
+        };
+        let result = batch_config(&cfg, &batch);
+        assert!(!result.message.yupao_send_resume);
+        assert_eq!(result.message.mode, MessageMode::Platform);
+        assert!(cfg.message.yupao_send_resume);
+    }
+
+    #[test]
     fn validate_blocks_liepin_and_nationwide_cities() {
         let mut cfg = Config::default();
         cfg.schedule.batches.push(ScheduleBatch {
@@ -929,9 +1005,18 @@ mod tests {
             quantity: 5,
             rest_minutes: 10,
         });
-        assert!(validate_schedule_config(&cfg, true).is_err());
+        assert!(validate_schedule_config(&cfg, true)
+            .unwrap_err()
+            .to_string()
+            .contains("猎聘"));
 
         cfg.schedule.batches[0].platform = Platform::Zhaopin;
+        cfg.search.city = "南京".into();
+        assert!(validate_schedule_config(&cfg, true)
+            .unwrap_err()
+            .to_string()
+            .contains("平台与账号不符"));
+        cfg.platform = Platform::Zhaopin;
         cfg.search.city = "全国".into();
         assert!(validate_schedule_config(&cfg, true).is_err());
         cfg.search.city = "南京".into();

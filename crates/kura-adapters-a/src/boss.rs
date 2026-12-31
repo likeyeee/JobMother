@@ -74,7 +74,7 @@ pub const DEFAULT_SELECTORS: &[(&str, &str)] = &[
         "chat_editor",
         r#"#chat-input, .input-area[contenteditable="true"], textarea.input-area, [contenteditable="true"][role="textbox"], textarea[placeholder*="消息"], [contenteditable="true"]"#,
     ),
-    ("chat_send", ".send-message"),
+    ("chat_send", ".send-message, .chat-op .btn-send"),
     (
         "outgoing_messages",
         ".message-item.item-myself .text-content, .message-item.is-self .text, .message-item.is-self .message-text, .message-item.is-me .text, .message-item.is-me .message-text, .message-item.send .text",
@@ -315,6 +315,7 @@ struct CachedCompanyProfile {
 #[derive(Debug, Clone)]
 struct ChatBindingRecord {
     job_id: String,
+    editor_path: String,
     token: String,
     scope_path: String,
 }
@@ -658,6 +659,15 @@ impl BossAdapter {
     }
 
     pub async fn is_logged_in(&self, page: &dyn PageHandle, config: &Config) -> Result<bool, KuraError> {
+        if !config.selectors.contains_key("profile") {
+            if let Some(probe) = kura_browser::login_state_js("boss", None) {
+                let state = page.evaluate(&probe).await?;
+                if state == "verification" {
+                    return Err(KuraError::NeedsAttention("网站要求验证，请在浏览器手动完成后重新运行".into()));
+                }
+                return Ok(state == "authenticated");
+            }
+        }
         let sel = default_selector("profile", config);
         let val = page
             .evaluate_with_arg(
@@ -1329,7 +1339,7 @@ impl BossAdapter {
     const dialog = btn.closest('[role="dialog"], [aria-modal="true"], .dialog-wrap, .dialog-container, .boss-dialog, .modal');
     const r = btn.getBoundingClientRect();
     const token = 'kura-dismiss-' + Math.random().toString(36).slice(2);
-    btn.setAttribute('data-kura-target', token);
+    btn.setAttribute('data-kura-target', token); btn[Symbol.for('deliverdesk.clickTarget')] = token;
     return {{ found: true, token, dialogPath: pathFn(dialog), x: r.left + r.width / 2, y: r.top + r.height / 2 }};
   }}
   return {{ found: false }};
@@ -1600,7 +1610,17 @@ impl BossAdapter {
         message: &str,
         after: usize,
     ) -> Result<bool, KuraError> {
-        let editor_sel = default_selector("chat_editor", config);
+        let pin = self
+            .state
+            .lock()
+            .unwrap()
+            .chat_bindings
+            .get(page.id())
+            .cloned();
+        let editor_sel = pin
+            .as_ref()
+            .map(|b| b.editor_path.clone())
+            .unwrap_or_else(|| default_selector("chat_editor", config));
         let outgoing_sel = default_selector("outgoing_messages", config);
         let val = page
             .evaluate_with_arg(
@@ -1608,15 +1628,19 @@ impl BossAdapter {
   const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');
   const scope = document.querySelector(args.scope);
   const editor = document.querySelector(args.editor);
-  if (!scope || !editor) return false;
+  if (!scope || !editor || !scope.contains(editor) || !args.message.trim()) return false;
+  const binding = editor[Symbol.for("deliverdesk.chatIdentity")];
+  if (args.token && (!binding || binding.token!==args.token || !binding.check())) return false;
   const draft = editor.getAttribute('contenteditable') === 'true' ? (editor.innerText || '') : (editor.value || '');
   if (draft.trim()) return false;
   if ([...scope.querySelectorAll('*')].some(e => vis(e) && !e.children.length && (e.innerText || '').trim() === '发送失败')) return false;
   const msgs = [...scope.querySelectorAll(args.outgoing)].filter(e => vis(e) && (e.innerText || '').trim() === args.message);
+  if (msgs.length !== args.after + 1) return false;
   for (const item of msgs.slice(args.after)) {
     const bubble = item.closest('.message-item');
     if (!bubble) continue;
-    const ok = [...bubble.querySelectorAll('*')].some(m => vis(m) && !m.children.length && /^(?:送达|已读|发送成功)$/.test((m.innerText || '').trim()));
+    const ok = [...bubble.querySelectorAll('.message-status,.status-delivery,.status-read,[data-message-status]')]
+      .some(m => vis(m) && !item.contains(m) && /^(?:送达|已送达|已读|发送成功)$/.test((m.innerText || '').trim()));
     if (ok) return true;
   }
   return false;
@@ -1625,6 +1649,7 @@ impl BossAdapter {
                     "scope": scope_path,
                     "editor": editor_sel,
                     "outgoing": outgoing_sel,
+                    "token": pin.as_ref().map(|b| &b.token),
                     "message": message,
                     "after": after,
                 }),
@@ -1724,6 +1749,7 @@ impl BossAdapter {
             page.id().to_string(),
             ChatBindingRecord {
                 job_id: job.job_id.clone(),
+                editor_path: editor_path.to_string(),
                 token: token.clone(),
                 scope_path: scope_path.to_string(),
             },
@@ -1749,6 +1775,152 @@ impl BossAdapter {
         sanitize_chat_binding_diagnostic(&raw)
     }
 
+    /// Navigate only to the site's own existing-conversation link. Never repeat
+    /// the first-contact action to recover a failed or incomplete delivery.
+    async fn open_existing_chat(
+        &self,
+        page: &dyn PageHandle,
+        job: &Job,
+        config: &Config,
+    ) -> Result<(), KuraError> {
+        self.gate(page, config).await?;
+        if canonical_job_url(&page.url().await?)?.0 != job.job_id {
+            return Err(KuraError::LayoutChanged("会话入口的职位编号已变化".into()));
+        }
+        let target = page.evaluate_with_arg(r#"x => {
+          const shown = n => n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden';
+          const all = s => [...document.querySelectorAll(s)].filter(shown);
+          const same = (n,t) => !!t && n.innerText.trim() === t;
+          if (location.origin !== 'https://www.zhipin.com' || location.pathname !== '/job_detail/'+x.id+'.html'
+              || !all('h1').some(n => same(n,x.title))
+              || !all('.company-info a, .company-name, .sider-company a').some(n => same(n,x.company))) return '';
+          const links = all('.btn-startchat[redirect-url]').filter(n => same(n,'继续沟通') || same(n,'已沟通'));
+          if (links.length !== 1) return '';
+          const u = new URL(links[0].getAttribute('redirect-url'), location.href);
+          if (u.origin !== location.origin || u.pathname !== '/web/geek/chat' || u.username || u.password ||
+              u.searchParams.getAll('jobId').length !== 1 || u.searchParams.get('jobId') !== x.id ||
+              u.searchParams.getAll('id').length !== 1 || !u.searchParams.get('id')) return '';
+          return u.href;
+        }"#, json!({"id":job.job_id, "title":job.title, "company":job.company})).await?;
+        let url = target.as_str().filter(|v| !v.is_empty()).ok_or_else(||
+            KuraError::LayoutChanged("无法核对原职位的继续沟通入口，未重新发起沟通".into()))?;
+        self.state.lock().unwrap().chat_bindings.remove(page.id());
+        page.goto(url).await.map_err(|_| KuraError::LayoutChanged("打开原职位会话失败，未重新发起沟通".into()))?;
+        self.gate(page, config).await
+    }
+
+    /// Modern BOSS renders the job card without a link. Pin the current row
+    /// and editor, open its read-only job page and check the actual job ID.
+    async fn bind_position_card(
+        &self,
+        page: &dyn PageHandle,
+        config: &Config,
+        job: &Job,
+        probe: &Value,
+    ) -> Result<(String, String), KuraError> {
+        let driver = self.driver.as_ref().ok_or_else(|| KuraError::LayoutChanged(
+            "核对职位卡片需要当前账号的求职浏览器".into()))?;
+        let scope = probe["scopePath"].as_str().unwrap_or_default();
+        let editor = probe["editorPath"].as_str().unwrap_or_default();
+        let card = probe["cardPath"].as_str().unwrap_or_default();
+        let tabs: HashSet<_> = driver.list_tabs().await?.into_iter().map(|t| t.id).collect();
+        let token = self.install_chat_binding(page, config, job, scope, editor, card, false, false, None).await?;
+        let point = page.evaluate_with_arg(r#"x => {
+          const e = document.querySelector(x.card), input = document.querySelector(x.editor);
+          const b = input?.[Symbol.for('deliverdesk.chatIdentity')];
+          if (!e || !b || b.token !== x.token || !b.check() || e.innerText.trim() !== x.title) return null;
+          e[Symbol.for('deliverdesk.actionGuard')] = () => b.check() && e.isConnected && e.innerText.trim() === x.title;
+          Object.defineProperty(e,Symbol.for('deliverdesk.clickTarget'),{value:x.token,configurable:true});
+          const r=e.getBoundingClientRect();
+          return {x:r.left+r.width/2,y:r.top+r.height/2};
+        }"#, json!({"card":card,"editor":editor,"title":job.title,"token":token})).await?;
+        let (Some(x),Some(y)) = (point["x"].as_f64(),point["y"].as_f64()) else {
+            return Err(KuraError::LayoutChanged("查看职位前会话已变化".into()));
+        };
+        page.click_guarded(&token,x,y).await.map_err(|_| KuraError::LayoutChanged(
+            "无法打开当前会话的职位卡片，未发送".into()))?;
+        let deadline = Instant::now() + Duration::from_secs(config.browser.timeout_seconds.min(8) as u64);
+        loop {
+            if let Some(tab) = driver.active_page().await.filter(|p| !tabs.contains(p.id()) && p.platform() == Platform::Boss) {
+                let address = tab.url().await?;
+                if address != "about:blank" && !address.is_empty() {
+                    self.gate(tab.as_ref(),config).await?;
+                    let matches = canonical_job_url(&address).is_ok_and(|(id,_)| id == job.job_id);
+                    if !matches {
+                        return Err(KuraError::LayoutChanged("聊天职位卡片的编号与投递目标不同，未发送".into()));
+                    }
+                    let ready = tab.evaluate_with_arg(r#"x => {
+                      const title = [...document.querySelectorAll('h1')].some(n=>n.innerText.trim()===x.title);
+                      const company = [...document.querySelectorAll('.company-info a,.company-name,.sider-company a')].some(n=>n.innerText.trim()===x.company);
+                      return title && company && location.pathname === '/job_detail/'+x.id+'.html';
+                    }"#,json!({"title":job.title,"company":job.company,"id":job.job_id})).await?;
+                    if ready == true {
+                        tab.close().await?;
+                        page.show().await?;
+                        self.gate(page,config).await?;
+                        if self.check_chat_binding(page,editor,&token,true).await? {
+                            return Ok((editor.to_string(),scope.to_string()));
+                        }
+                        return Err(KuraError::LayoutChanged("核对职位时会话发生变化，未发送".into()));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(KuraError::LayoutChanged("未确认聊天职位编号和公司，未发送".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+    }
+
+    async fn wait_for_chat(
+        &self, page: &dyn PageHandle, config: &Config, job: &Job,
+    ) -> Result<(String, String), KuraError> {
+        let deadline = Instant::now() + Duration::from_secs(config.browser.timeout_seconds as u64);
+        loop {
+            self.gate(page, config).await?;
+            let ready = page.evaluate_with_arg(r#"sel => {
+                const visible = n => !!n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden';
+                return [...document.querySelectorAll(sel)].filter(visible).length === 1 &&
+                    (location.pathname !== '/web/geek/chat' ||
+                    [...document.querySelectorAll('.chat-conversation .position-name')].some(n => visible(n) && n.innerText.trim()) &&
+                    [...document.querySelectorAll('.chat-user .friend-content.selected')].some(visible));
+            }"#,json!(default_selector("chat_editor",config))).await?;
+            if ready == true {
+                // A cold conversation renders the position, then fills the rest
+                // of its header. Wait for that render before pinning the nodes.
+                let settled = page.evaluate(r#"new Promise(resolve=>{
+                  const pane = document.querySelector('.chat-conversation');
+                  if (!pane) return resolve(location.pathname!=='/web/geek/chat');
+                  let quiet, timer;
+                  const header = pane.querySelector('.user-info-wrap')?.parentElement || pane;
+                  const card = pane.querySelector('.chat-position-content');
+                  const done = ok => {
+                    clearTimeout(quiet); clearTimeout(timer); observer.disconnect();
+                    document.removeEventListener('pointerdown',cancel,true);
+                    document.removeEventListener('keydown',cancel,true);
+                    resolve(ok && pane.isConnected && header.isConnected && !!card?.isConnected);
+                  };
+                  const cancel = () => done(false);
+                  const reset = () => { clearTimeout(quiet); quiet=setTimeout(()=>done(true),1200); };
+                  const observer = new MutationObserver(reset);
+                  for (const node of [header,card]) if(node) observer.observe(node,{subtree:true,childList:true,characterData:true});
+                  document.addEventListener('pointerdown',cancel,true);
+                  document.addEventListener('keydown',cancel,true);
+                  timer=setTimeout(cancel,4500); reset();
+                })"#).await?;
+                if settled != true {
+                    return Err(KuraError::LayoutChanged("职位卡片加载期间会话不稳定，未发送".into()));
+                }
+                self.gate(page,config).await?;
+                return self.resolve_chat_scope(page,config,job).await;
+            }
+            if Instant::now() >= deadline {
+                return Err(KuraError::LayoutChanged("原职位聊天页未出现唯一的输入框和选中会话".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     async fn resolve_chat_scope(
         &self,
         page: &dyn PageHandle,
@@ -1767,14 +1939,14 @@ impl BossAdapter {
         if let Some(binding) = existing_binding {
             if binding.job_id != job.job_id
                 || !self
-                    .check_chat_binding(page, &editor_sel, &binding.token, false)
+                    .check_chat_binding(page, &binding.editor_path, &binding.token, false)
                     .await?
             {
                 return Err(KuraError::LayoutChanged(
                     "已核对的会话发生变化，请重新核对收件人；未继续发送".to_string(),
                 ));
             }
-            return Ok((editor_sel, binding.scope_path));
+            return Ok((binding.editor_path, binding.scope_path));
         }
 
         let probe = page
@@ -1787,13 +1959,30 @@ impl BossAdapter {
   if (editors.length !== 1) return {{ status: 'bad_editor', count: editors.length }};
   const editor = editors[0];
   const scopes = [...document.querySelectorAll(args.scopeSel)].filter(s => vis(s) && s.contains(editor));
+  if (location.origin === 'https://www.zhipin.com' && location.pathname === '/web/geek/chat') {{
+    const pane = editor.closest('.chat-conversation');
+    const one = (el,sel) => {{
+      const found = [...(el?.querySelectorAll(sel)||[])].filter(vis);
+      return found.length === 1 ? found[0] : null;
+    }};
+    const name = one(pane,'.user-info .base-info .name-text');
+    const title = one(pane,'.chat-position-content .position-name');
+    const row = one(document,'.chat-user .user-list .friend-content.selected:not(.drawer)');
+    const exact = (n,text) => !!text && n?.innerText.trim() === text;
+    const company = (root,sel) => [...(root?.querySelectorAll(sel)||[])].filter(n=>vis(n)&&exact(n,args.company)).length===1;
+    if (!pane || !row || !name || !title || !exact(title,args.title) || !exact(name,args.name)
+        || !exact(one(row,'.name-text'),args.name)
+        || !company(row,'.title-box .name-box > span:not(.name-text)')
+        || !company(pane,'.user-info .base-info > span:not(.base-title)')) return {{status:'identity_mismatch'}};
+    return {{status:'position',scopePath:pathFn(pane),editorPath:pathFn(editor),cardPath:pathFn(title)}};
+  }}
   const valid = [];
   const observed = [];
   for (const s of scopes) {{
     const links = [...s.querySelectorAll('a[href*="/job_detail/"]')].filter(vis).map(a => a.href);
     observed.push(...links);
     if (links.length > 0 && links.every(h => h.includes('/job_detail/' + args.jobId + '.html'))) {{
-      valid.push({{ path: pathFn(s), text: s.innerText || '' }});
+      if (args.company && (s.innerText || '').includes(args.company)) valid.push({{ path:pathFn(s) }});
     }}
   }}
   if (valid.length) return {{ status: 'direct', scope: valid[valid.length - 1], editorPath: pathFn(editor) }};
@@ -1805,6 +1994,9 @@ impl BossAdapter {
                     "editorSel": editor_sel,
                     "scopeSel": scope_sel,
                     "jobId": job.job_id,
+                    "title": job.title,
+                    "company": job.company,
+                    "name": job.recruiter.split_whitespace().next().unwrap_or_default(),
                 }),
             )
             .await?;
@@ -1816,15 +2008,17 @@ impl BossAdapter {
                     "聊天输入框匹配到 {c} 个可见元素，请运行诊断检查"
                 )))
             }
-            Some("direct") => {
-                let scope_text = probe
-                    .get("scope")
-                    .and_then(|s| s.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !scope_text.contains(&job.company) {
-                    return Err(KuraError::LayoutChanged("当前会话公司不匹配".to_string()));
+            Some("position") => {
+                let result = self.bind_position_card(page,config,job,&probe).await;
+                if result.is_err() {
+                    self.state.lock().unwrap().chat_bindings.remove(page.id());
                 }
+                result
+            }
+            Some("identity_mismatch") => Err(KuraError::LayoutChanged(
+                "选中会话、招聘方、公司或职位标题不一致，未发送".into()
+            )),
+            Some("direct") => {
                 let scope_path = probe
                     .get("scope")
                     .and_then(|s| s.get("path"))
@@ -1860,15 +2054,30 @@ impl PlatformAdapter for BossAdapter {
         timeout_secs: u32,
     ) -> Result<(), KuraError> {
         let cfg = Config::default();
-        let url = page.url().await?;
-        if Url::parse(&url)
-            .map(|u| u.host_str() == Some("www.zhipin.com"))
-            .unwrap_or(false)
-            && self.is_logged_in(page, &cfg).await?
-        {
-            self.gate(page, &cfg).await?;
-            page.show().await?;
-            return Ok(());
+        // The first document may still be about:blank, or the SPA may not have
+        // mounted its header. Do not replace a restored session with the QR page.
+        let ready_by = Instant::now() + Duration::from_secs(u64::from(timeout_secs.min(8)));
+        loop {
+            let url = page.url().await?;
+            if let Some(err) = check_security_redirect(&url) {
+                return Err(KuraError::NeedsAttention(err));
+            }
+            if let Ok(u) = Url::parse(&url) {
+                if u.host_str() == Some("www.zhipin.com") {
+                    if self.is_logged_in(page, &cfg).await? {
+                        self.gate(page, &cfg).await?;
+                        page.show().await?;
+                        return Ok(());
+                    }
+                    if u.path().starts_with("/web/user") {
+                        break;
+                    }
+                }
+            }
+            if Instant::now() >= ready_by {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         page.goto(LOGIN_URL).await?;
         page.show().await?;
@@ -2080,6 +2289,8 @@ impl PlatformAdapter for BossAdapter {
         config: &Config,
     ) -> Result<Job, KuraError> {
         self.release_approved_job(page).await;
+        self.set_expected_context(None);
+        self.state.lock().unwrap().chat_bindings.remove(page.id());
         let raw_url = self
             .state
             .lock()
@@ -2398,26 +2609,22 @@ impl PlatformAdapter for BossAdapter {
         &self,
         page: &dyn PageHandle,
         job: &Job,
+        expected: Option<&str>,
+        config: &Config,
     ) -> Result<SendResult, KuraError> {
-        let cfg = Config::default();
-        self.gate(page, &cfg).await?;
-        let (_, scope_path) = self.resolve_chat_scope(page, &cfg, job).await?;
-        let msg = "";
-        if self
-            .has_delivery_receipt(page, &cfg, &scope_path, msg, 0)
-            .await?
-        {
-            return Ok(SendResult::new(
-                SendStatus::Sent,
-                "当前会话的己方消息已出现送达/已读回执",
-                None,
-            ));
+        self.gate(page, config).await?;
+        let Some(text) = expected.filter(|t| !t.trim().is_empty()) else {
+            return Ok(SendResult::new(SendStatus::Unknown,
+                "没有保存本次招呼原文，无法凭历史消息确认送达", None));
+        };
+        self.open_existing_chat(page, job, config).await?;
+        let (_, scope) = self.wait_for_chat(page, config, job).await?;
+        if self.has_delivery_receipt(page, config, &scope, text, 0).await? {
+            return Ok(SendResult::new(SendStatus::Sent,
+                "只读核验：同一职位的己方招呼原文与送达回执一致", Some(text.to_owned())));
         }
-        Ok(SendResult::new(
-            SendStatus::Unknown,
-            "未看到明确送达回执；请人工核对，不会自动重发",
-            None,
-        ))
+        Ok(SendResult::new(SendStatus::Partial,
+            "只读核验已确认该职位会话，未找到同一招呼原文的送达回执，未重新发起沟通", None))
     }
 
     async fn read_conversation(
@@ -2427,7 +2634,27 @@ impl PlatformAdapter for BossAdapter {
         config: &Config,
     ) -> Result<ConversationData, KuraError> {
         self.gate(page, config).await?;
-        let (_, scope_path) = self.resolve_chat_scope(page, config, job).await?;
+        let pinned = self
+            .state
+            .lock()
+            .unwrap()
+            .chat_bindings
+            .get(page.id())
+            .cloned();
+        let (_, scope_path) = if pinned.is_some() {
+            self.resolve_chat_scope(page, config, job).await?
+        } else {
+            // An existing conversation can be reopened from the verified
+            // posting. Never issue a first-contact click for a reply.
+            let detail = self.inspect_job(page, job, config).await?;
+            if !detail.contacted {
+                return Err(KuraError::ConversationChanged(
+                    "原职位没有显示已沟通，不发起新联系".into(),
+                ));
+            }
+            self.open_existing_chat(page, job, config).await?;
+            self.wait_for_chat(page, config, job).await?
+        };
         let raw_msgs = page
             .evaluate_with_arg(
                 &format!(
@@ -2443,6 +2670,7 @@ impl PlatformAdapter for BossAdapter {
             state.can_reply = false;
             state.reason = "招聘方已拒绝沟通，请人工处理".to_string();
         }
+        self.set_expected_context(Some(state.fingerprint.clone()));
         Ok(ConversationData {
             fingerprint: state.fingerprint,
             reply_key: state.reply_key,
@@ -2492,24 +2720,39 @@ impl PlatformAdapter for BossAdapter {
             .unwrap_or("")
             .to_string();
         if !existing_draft.trim().is_empty() {
-            return Err(KuraError::LayoutChanged("输入框已有草稿，请先人工处理".to_string()));
+            return Err(KuraError::ConversationChanged(
+                "输入框已有草稿，请先人工处理".to_string(),
+            ));
         }
 
         let outgoing_sel = default_selector("outgoing_messages", config);
+        let send_token = Uuid::new_v4().simple().to_string();
         let before = page
             .evaluate_with_arg(
                 r#"args => {
   const scope = document.querySelector(args.scope);
-  if (!scope) return 0;
+  if (!scope) return null;
+  // Keep this snapshot across typing AND every poll of the disabled send
+  // button. Replacing it while waiting can authorize a stale reply.
+  const snapshot = () => JSON.stringify([...scope.querySelectorAll('.message-item')].slice(-100).map(row=>[
+    row.getAttribute('data-mid')||row.getAttribute('data-message-id')||'',
+    row.matches('.item-myself, .is-self, .is-me, .send'),
+    [...row.querySelectorAll('.text-content,.text')].map(n=>n.innerText?.trim())
+  ]));
+  const before=snapshot();
+  scope[Symbol.for('kura.boss.replyTurn')] = {token:args.token,valid:()=>scope.isConnected && snapshot()===before};
   return [...scope.querySelectorAll(args.outgoing)].filter(e => (e.innerText || '').trim() === args.msg).length;
 }"#,
-                json!({ "scope": scope_path, "outgoing": outgoing_sel, "msg": text }),
+                json!({ "scope": scope_path, "outgoing": outgoing_sel, "msg": text, "token":send_token }),
             )
             .await?
             .as_u64()
-            .unwrap_or(0) as usize;
+            .ok_or_else(||KuraError::ConversationChanged("聊天区域已变化，未输入正文".into()))? as usize;
 
         let expected_ctx = self.state.lock().unwrap().last_expected_context.clone();
+        if before != 0 && expected_ctx.is_none() {
+            return Err(KuraError::LayoutChanged("当前会话已有相同文字，不再发送".into()));
+        }
         if let Some(ref exp) = expected_ctx {
             let ctx = self.read_conversation(page, job, config).await?;
             if &ctx.fingerprint != exp || !ctx.can_reply {
@@ -2548,7 +2791,9 @@ impl PlatformAdapter for BossAdapter {
             .trim()
             .to_string();
         if editor_now != text.trim() {
-            return Err(KuraError::LayoutChanged("待发送草稿已变化，未点击发送".to_string()));
+            return Err(KuraError::ConversationChanged(
+                "待发送草稿已变化，未点击发送".to_string(),
+            ));
         }
         if self.check_conversation_declined(page, &scope_path).await? {
             return Ok(SendResult::new(
@@ -2568,8 +2813,10 @@ impl PlatformAdapter for BossAdapter {
         }
 
         let send_sel = default_selector("chat_send", config);
-        let btn = page
-            .evaluate_with_arg(
+        let target_binding = self.state.lock().unwrap().chat_bindings.get(page.id()).map(|b| b.token.clone());
+        let button_deadline = Instant::now() + Duration::from_secs(4);
+        let btn = loop {
+            let probe = page.evaluate_with_arg(
                 r#"args => {
   const vis = e => !!(e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none');
   const scope = document.querySelector(args.scope);
@@ -2577,18 +2824,51 @@ impl PlatformAdapter for BossAdapter {
   const cands = [...scope.querySelectorAll('button, a, [role="button"], ' + args.sendSel)].filter(e =>
     vis(e) && (e.innerText || '').trim() === '发送');
   if (cands.length !== 1) return { found: false, count: cands.length };
-  const r = cands[0].getBoundingClientRect();
+  const button=cands[0], editor=document.querySelector(args.editor);
+  const binding=editor?.[Symbol.for('deliverdesk.chatIdentity')];
+  const turn = scope[Symbol.for('kura.boss.replyTurn')];
+  if (!turn || turn.token!==args.token || !turn.valid()) return { changed:true };
+  const guard = () => button.isConnected && vis(button) && scope.contains(button)
+    && (button.innerText || '').trim() === '发送' && !button.disabled
+    && !button.classList.contains('disabled') && button.getAttribute('aria-disabled') !== 'true'
+    && editor && scope.contains(editor) && document.querySelector(args.editor) === editor
+    && (editor.isContentEditable ? editor.innerText : editor.value).trim() === args.text
+    && (!args.binding || binding && binding.token === args.binding && binding.check())
+    && turn.token===args.token && turn.valid();
+  if (button.disabled || button.classList.contains('disabled') || button.getAttribute('aria-disabled')==='true')
+    return {waiting:true};
+  if (!guard()) return { found:false };
+  button[Symbol.for('deliverdesk.actionGuard')]=guard;
+  button.addEventListener('click',event=>{
+    if(!guard()){event.preventDefault();event.stopImmediatePropagation();}
+  },{capture:true,once:true});
+  Object.defineProperty(button,Symbol.for('deliverdesk.clickTarget'),{value:args.token,configurable:true});
+  button.scrollIntoView({behavior:'instant',block:'nearest',inline:'center'});
+  const r = button.getBoundingClientRect();
   return { found: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
 }"#,
-                json!({ "scope": scope_path, "sendSel": send_sel }),
+                json!({ "scope": scope_path, "sendSel": send_sel, "token":send_token, "editor":editor_sel, "text":text.trim(), "binding":target_binding }),
             )
             .await?;
-        if btn.get("found").and_then(Value::as_bool) != Some(true) {
-            return Err(KuraError::LayoutChanged("发送按钮不唯一或不可见".to_string()));
-        }
+            if probe["found"] == true {
+                break probe;
+            }
+            if probe["changed"] == true {
+                return Err(KuraError::ConversationChanged(
+                    "等待发送期间有新消息，已保留草稿，未提交".into(),
+                ));
+            }
+            if probe["waiting"] != true || Instant::now() >= button_deadline {
+                return Err(KuraError::ConversationChanged(
+                    "发送按钮未就绪，或会话、草稿有变化，未点击发送".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            self.gate(page, config).await?;
+        };
         let sx = btn.get("x").and_then(Value::as_f64).unwrap_or(0.0);
         let sy = btn.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-        page.click(sx, sy, MouseButton::Left).await?;
+        page.click_guarded(&send_token,sx,sy).await?;
 
         let deadline = Instant::now() + Duration::from_secs(config.browser.timeout_seconds as u64);
         while Instant::now() < deadline {
@@ -2734,7 +3014,29 @@ impl BossAdapter {
             (x, y)
         };
 
-        let click_res = page.click(bx, by, MouseButton::Left).await;
+        let token = Uuid::new_v4().simple().to_string();
+        let ready = page.evaluate_with_arg(r#"x => {
+            const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+            const text = e => e.innerText.trim();
+            const candidates = [...document.querySelectorAll('a,button,[role="button"],[role="link"]')]
+                .filter(e => visible(e) && /^(立即沟通|打招呼)$/.test(text(e)));
+            if (candidates.length !== 1) return false;
+            const b = candidates[0];
+            const guard = Symbol.for('deliverdesk.actionGuard'), prior = b[guard];
+            const ok = () => b.isConnected && visible(b) && /^(立即沟通|打招呼)$/.test(text(b))
+                && location.origin === 'https://www.zhipin.com' && location.pathname === '/job_detail/'+x.id+'.html'
+                && [...document.querySelectorAll('h1')].some(n => visible(n)&&text(n)===x.title)
+                && [...document.querySelectorAll('.sider-company .company-info a,.company-name')].some(n => visible(n)&&text(n)===x.company)
+                && (!prior || prior());
+            if (!ok()) return false;
+            b[guard] = ok;
+            Object.defineProperty(b,Symbol.for('deliverdesk.clickTarget'),{value:x.token,configurable:true});
+            return true;
+        }"#,json!({"id":job.job_id,"title":job.title,"company":job.company,"token":token})).await?;
+        if ready != true {
+            return Err(KuraError::ContactNotStarted("沟通前无法核对职位、公司和唯一按钮，未点击".into()));
+        }
+        let click_res = page.click_guarded(&token,bx,by).await;
         if let Err(e) = click_res {
             if e.is_not_dispatched() {
                 return Err(KuraError::ContactNotStarted(format!(
@@ -2793,7 +3095,20 @@ impl BossAdapter {
             {
                 contact_confirmed = true;
             }
-            if self.resolve_chat_scope(page, config, job).await.is_ok() {
+            if config.message.mode != MessageMode::Platform && (contact_confirmed || message_confirmed
+                || Url::parse(&cur_url).is_ok_and(|u|u.path()=="/web/geek/chat")) {
+                let ready = async {
+                    if cur_url.contains("/job_detail/") {
+                        self.open_existing_chat(page,job,config).await?;
+                    }
+                    self.wait_for_chat(page,config,job).await
+                }.await;
+                if let Err(e) = ready {
+                    return Ok(SendResult::new(
+                        if contact_confirmed || message_confirmed { SendStatus::Partial } else { SendStatus::Unknown },
+                        format!("未发送配置文字，核对收件人失败：{}", e.clean_message()), None,
+                    ));
+                }
                 contact_confirmed = true;
                 chat_ready = true;
             }

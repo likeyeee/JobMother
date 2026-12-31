@@ -46,6 +46,14 @@ use webview_host::WebViewHost;
 const SPLASH_LABEL: &str = "splashscreen";
 const SPLASH_FALLBACK_MS: u64 = 4500;
 
+struct StartupFailure(String);
+
+#[tauri::command]
+fn startup_issue(app: AppHandle) -> Option<String> {
+    app.try_state::<StartupFailure>()
+        .map(|issue| issue.0.clone())
+}
+
 struct SplashState {
     closed: Arc<AtomicBool>,
 }
@@ -147,6 +155,102 @@ fn build_browser_factory(host: WebViewHost) -> AccountBrowserFactory {
             None
         }
     })
+}
+
+fn open_account_manager(
+    data_dir: &std::path::Path,
+    browser_host: &WebViewHost,
+) -> Result<Arc<AccountManager>, String> {
+    let tauri::async_runtime::RuntimeHandle::Tokio(rt_handle) = tauri::async_runtime::handle();
+    let _rt_guard = rt_handle.enter();
+    let manager = Arc::new(
+        AccountManager::open_with_account_adapters(
+            data_dir,
+            Some(build_browser_factory(browser_host.clone())),
+            Some(build_account_adapter_factory()),
+            None,
+        )
+        .map_err(|e| format!("初始化 AccountManager 失败: {e}"))?,
+    );
+    manager.attach_runtime(rt_handle.clone());
+    let weak_manager = Arc::downgrade(&manager);
+    browser_host.set_login_state_handler(move |acct_id, observed, source| {
+        weak_manager.upgrade()
+            .and_then(|mgr| mgr.set_account_login_state(acct_id, observed, source).ok())
+            .map(|tr| tr.next)
+            .unwrap_or(observed)
+    });
+    let reg = manager.registry();
+    if reg.migrated_from_legacy {
+        if let Some(default_acct) = reg.accounts.iter().find(|a| a.id == "default") {
+            let _ = migrate_legacy_profile_dir(data_dir, default_acct.platform);
+        }
+    }
+    for acct in &reg.accounts {
+        browser_host.register_account_with_login(&acct.id, acct.platform, acct.login_state);
+    }
+    Ok(manager)
+}
+
+/// Run a single CLI operation on the native event loop. The hidden owner window
+/// hosts only the selected account's WebView2. There is no shell UI or IPC server.
+#[cfg(windows)]
+pub fn with_background_account<F, Fut, T>(
+    root: std::path::PathBuf,
+    account_id: String,
+    operation: F,
+) -> Result<T, String>
+where
+    F: FnOnce(Arc<kura_engine::KuraService>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    T: Send + 'static,
+{
+    let id = kura_types::validate_account_id(&account_id).map_err(|e| e.to_string())?;
+    if !root.join("accounts.json").is_file() {
+        return Err("找不到账号注册表，请先在桌面端登录或指定 KURA_DATA_DIR".into());
+    }
+    let _instance = SingleInstanceLock::acquire(&root)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app = tauri::Builder::default()
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let host = WebViewHost::new(
+                handle.clone(),
+                root.clone(),
+                SpotlightRouter::new(SpotlightWindow::new(handle.clone(), root.clone())),
+            );
+            let setup = (|| -> Result<_, String> {
+                WindowBuilder::new(app, "main")
+                    .visible(false)
+                    .skip_taskbar(true)
+                    .inner_size(1280.0, 850.0)
+                    .build()
+                    .map_err(|err| err.to_string())?;
+                let manager = open_account_manager(&root, &host)?;
+                let service = manager.account_service(&id).map_err(|e| e.to_string())?;
+                Ok((manager, service))
+            })();
+            tauri::async_runtime::spawn(async move {
+                let result = match setup {
+                    Ok((manager, service)) => {
+                        host.set_account_running(&id, true);
+                        let result = tokio::spawn(operation(service)).await
+                            .unwrap_or_else(|_| Err("后台任务异常中断，请核对投递记录".into()));
+                        manager.shutdown().await;
+                        host.destroy_all();
+                        result
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = tx.send(result);
+                handle.exit(0);
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .map_err(|e| format!("启动 WebView2 失败：{e}"))?;
+    app.run_return(|_, _| {});
+    rx.try_recv().map_err(|_| "后台窗口已关闭，请核对任务状态".to_string())?
 }
 
 pub fn run() {
@@ -312,42 +416,21 @@ pub fn run() {
 
             let browser_host = WebViewHost::new(app_handle.clone(), data_dir.clone(), spotlight.clone());
 
-            // Initialize AccountManager inside Tauri's Tokio runtime context.
-            let manager = {
-                let tauri::async_runtime::RuntimeHandle::Tokio(rt_handle) =
-                    tauri::async_runtime::handle();
-                let _rt_guard = rt_handle.enter();
-                let mgr = Arc::new(
-                    AccountManager::open_with_account_adapters(
-                        &data_dir,
-                        Some(build_browser_factory(browser_host.clone())),
-                        Some(build_account_adapter_factory()),
-                        None,
-                    )
-                    .map_err(|e| format!("初始化 AccountManager 失败: {e}"))?,
-                );
-                mgr.attach_runtime(rt_handle.clone());
-                mgr
-            };
-
-            let mgr_login = manager.clone();
-            browser_host.set_login_state_handler(move |acct_id, observed, source| {
-                mgr_login
-                    .set_account_login_state(acct_id, observed, source)
-                    .map(|tr| tr.next)
-                    .unwrap_or(observed)
-            });
-
-            // Move legacy `./data/profiles/<platform>` before any WebView2 spawns.
-            let reg = manager.registry();
-            if reg.migrated_from_legacy {
-                if let Some(default_acct) = reg.accounts.iter().find(|a| a.id == "default") {
-                    let _ = migrate_legacy_profile_dir(&data_dir, default_acct.platform);
+            let manager = match open_account_manager(&data_dir, &browser_host) {
+                Ok(manager) => manager,
+                Err(reason) => {
+                    let hint = if reason.contains("accounts.json") {
+                        "账号注册表 accounts.json 无法读取。"
+                    } else if reason.contains("global-preset.yaml") {
+                        "全局配置 global-preset.yaml 无法读取或未通过校验。"
+                    } else {
+                        "无法加载本地数据，请检查目录权限、磁盘空间及配置文件。"
+                    };
+                    app.manage(StartupFailure(hint.into()));
+                    finish_splashscreen(&app_handle);
+                    return Ok(());
                 }
-            }
-            for acct in &reg.accounts {
-                browser_host.register_account_with_login(&acct.id, acct.platform, acct.login_state);
-            }
+            };
 
             let mgr_reaper = manager.clone();
             browser_host.spawn_idle_reaper(move || mgr_reaper.registry().idle_unload_minutes);
@@ -428,6 +511,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            startup_issue,
+            commands::account_retry_mount,
             commands::accounts_list,
             commands::account_create,
             commands::account_update_meta,

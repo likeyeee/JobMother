@@ -25,9 +25,24 @@ pub(crate) async fn click_selector(
     selector: &str,
 ) -> Result<(), kura_types::KuraError> {
     let sel_json = serde_json::to_string(selector).expect("selector JSON");
+    let pinned = selector.starts_with("[data-kura-yupao-")
+        || selector.starts_with("[data-kura-job58-apply=");
+    let token = uuid::Uuid::new_v4().simple().to_string();
     let rect = page
         .evaluate(&format!(
-            "(() => {{ const el = document.querySelector({sel_json}); if (!el) return null; el.scrollIntoView({{block:'center'}}); const r = el.getBoundingClientRect(); return {{x: r.left + r.width/2, y: r.top + r.height/2}}; }})()"
+            r#"(() => {{
+                const hits = document.querySelectorAll({sel_json});
+                if (hits.length !== 1) return null;
+                const el = hits[0];
+                if ({pinned}) {{
+                    const guard=el[Symbol.for('deliverdesk.actionGuard')];
+                    if (!guard || !guard()) return null;
+                    Object.defineProperty(el, Symbol.for('deliverdesk.clickTarget'), {{value:'{token}', configurable:true}});
+                }}
+                el.scrollIntoView({{block:'center',behavior:'instant'}});
+                const r = el.getBoundingClientRect();
+                return {{x: r.left + r.width/2, y: r.top + r.height/2}};
+            }})()"#
         ))
         .await?;
     let (Some(x), Some(y)) = (
@@ -38,6 +53,7 @@ pub(crate) async fn click_selector(
             "找不到可点击元素：{selector}"
         )));
     };
+    if pinned { return page.click_guarded(&token, x, y).await; }
     page.click(x, y, kura_types::MouseButton::Left).await
 }
 

@@ -484,7 +484,9 @@ async fn boss_city_switching_enforces_beijing_url_code_and_ignores_unselected_ch
         Platform::Boss,
         "https://www.zhipin.com/web/geek/jobs?query=AI%E5%BA%94%E7%94%A8&city=101230500",
         Arc::new(|script, _| {
-            if script.contains("challenge") {
+            if kura_browser::login_state_js("boss", None).as_deref() == Some(script) {
+                json!("authenticated")
+            } else if script.contains("challenge") {
                 json!({ "text": "正常搜索结果", "challenge": false })
             } else if script.contains("isActiveCityEl") {
                 json!(false)
@@ -685,16 +687,26 @@ async fn zhaopin_city_rejects_quanguo_and_buxian_fallback() {
         .unwrap_err();
     assert!(matches!(err, KuraError::NeedsAttention(_)));
 
-    // Explicit non-support error for IM replies on Zhaopin.
-    let job = Job::new("zhaopin:CC1J2", "Rust", "甲", "https://www.zhaopin.com/jobdetail/CC1J2.htm");
+    // Only an existing application with an original receipt can open a conversation.
+    let mut job = Job::new(
+        "zhaopin:CC1J2",
+        "Rust",
+        "甲",
+        "https://www.zhaopin.com/jobdetail/CC1J2.htm",
+    );
+    job.platform = Platform::Zhaopin;
+    let original = page.url().await.unwrap();
     assert!(matches!(
         adapter.read_conversation(&page, &job, &cfg).await,
-        Err(KuraError::NeedsAttention(_))
+        Err(KuraError::ConversationChanged(note)) if note.contains("缺少原投递招呼记录")
     ));
     assert!(matches!(
         adapter.send_custom(&page, &job, "hi", &cfg).await,
-        Err(KuraError::NeedsAttention(_))
+        Err(KuraError::ConversationChanged(note)) if note.contains("未绑定原职位")
     ));
+    assert_eq!(page.url().await.unwrap(), original);
+    assert!(page.clicks.lock().unwrap().is_empty());
+    assert!(page.inserts.lock().unwrap().is_empty());
     assert!(matches!(
         adapter.inbox_scan(&page, &cfg, 10).await,
         Err(KuraError::NeedsAttention(_))

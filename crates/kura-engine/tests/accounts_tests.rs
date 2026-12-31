@@ -96,7 +96,7 @@ impl PlatformAdapter for SlowBossAdapter {
         Ok(SendResult::new(SendStatus::Sent, "已送达", msg.map(str::to_string)))
     }
     async fn verify_approved_job(&self, _: &dyn PageHandle, _: &Job, _: &Config) -> Result<(), KuraError> { Ok(()) }
-    async fn delivery_receipt(&self, _: &dyn PageHandle, _: &Job) -> Result<SendResult, KuraError> {
+    async fn delivery_receipt(&self, _: &dyn PageHandle, _: &Job, _: Option<&str>, _: &Config) -> Result<SendResult, KuraError> {
         Ok(SendResult::new(SendStatus::Sent, "确认", None))
     }
     async fn read_conversation(&self, _: &dyn PageHandle, _: &Job, _: &Config) -> Result<ConversationData, KuraError> {

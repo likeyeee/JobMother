@@ -302,6 +302,7 @@ pub async fn bind_chat(
       const p = JSON.parse(origin.getAttribute('data-params') || '{{}}'), c = window.$CONFIG || {{}};
       return String(p.jobKind) + ':' + String(p.jobId) === source.jobKey
         && String(c.jobKind) + ':' + String(c.jobId) === source.displayKey
+        && (source.companyId === undefined || String(c.compId || '') === source.companyId)
         && String(p.imId) === source.id && p.recruiterName === source.name;
     }} catch {{ return false; }}
   }};
@@ -341,43 +342,39 @@ pub async fn bind_chat(
     Ok(token)
 }
 
-/// Click the chat header's `.anticon-work` job icon and verify the linked job's public metadata.
+/// Inspect the bound chat on the public detail page without navigating or sending.
 pub async fn inspect_chat_job(
     page: &dyn PageHandle,
     header: &LiepinChatHeader,
     token: &str,
 ) -> Result<(Value, String), KuraError> {
-    let icon = page
-        .evaluate_with_arg(
-            r#"tok => {
-  const btn = document.querySelector(`[data-kura-liepin-chat-job="${tok}"]`);
-  if (!btn) return null;
-  const r = btn.getBoundingClientRect();
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-}"#,
-            json!(token),
-        )
-        .await?;
-    let (Some(x), Some(y)) = (
-        icon.get("x").and_then(Value::as_f64),
-        icon.get("y").and_then(Value::as_f64),
-    ) else {
-        return Err(KuraError::LayoutChanged(
-            "猎聘会话头部职位图标未找到".to_string(),
-        ));
-    };
+    inspect_bound_chat_job(page, header, token, None).await
+}
+
+pub(crate) async fn inspect_bound_chat_job(
+    page: &dyn PageHandle,
+    header: &LiepinChatHeader,
+    token: &str,
+    job: Option<&Job>,
+) -> Result<(Value, String), KuraError> {
     let popup_res = page
         .evaluate_with_arg(
             &format!(
-                r#"args => {{
-  const data = ({LIEPIN_DETAIL_SCRIPT_JS})(document.body);
-  return {{ data, url: location.href }};
-}}"#
+                r#"token => {{
+          const binding = document[Symbol.for('kura.liepin.chatBinding')];
+          if (!binding || binding.token !== token || !binding.valid()) return null;
+          const data = ({LIEPIN_DETAIL_SCRIPT_JS})(document.body);
+          return {{ data, url: location.href }};
+        }}"#
             ),
-            json!({ "token": token, "x": x, "y": y }),
+            json!(token),
         )
         .await?;
-    let _ = MouseButton::Left;
+    if popup_res.is_null() {
+        return Err(KuraError::ConversationChanged(
+            "猎聘会话核对期间已变化，未继续".into(),
+        ));
+    }
     let url_raw = popup_res
         .get("url")
         .and_then(Value::as_str)
@@ -387,8 +384,19 @@ pub async fn inspect_chat_job(
         .get("data")
         .cloned()
         .unwrap_or(Value::Null);
+    let company = data["company"].as_str().unwrap_or("");
+    let live_id = data["company_id"].as_str().unwrap_or("");
+    let company_ok = match job {
+        Some(job) => {
+            company == job.company
+                && crate::liepin::chat_company_matches(job, &header.company, live_id)
+        }
+        None => company == header.company && !company.is_empty(),
+    };
     if data.get("title").and_then(Value::as_str) != Some(header.title.as_str())
-        || data.get("company").and_then(Value::as_str) != Some(header.company.as_str())
+        || !company_ok
+        || data["external"] == true
+        || data["identityConflict"] == true
     {
         return Err(KuraError::LayoutChanged(
             "猎聘会话关联职位与公开详情不一致，未继续发送".to_string(),
@@ -1112,7 +1120,7 @@ async fn send_web_dom_reply(
         ));
     }
     if let Some(exp) = expected_context {
-        if !ready_ctx.can_reply || ready_ctx.fingerprint != exp {
+        if ready_ctx.fingerprint != exp || ready.snapshot != state.snapshot {
             return Err(KuraError::ConversationChanged(
                 "猎聘会话或回复草稿发生变化，已保留草稿，未点击发送".to_string(),
             ));
@@ -1125,7 +1133,7 @@ async fn send_web_dom_reply(
   const b = document.querySelector(`[data-kura-liepin-reply-send="${tok}"]`);
   if (!b) return null;
   const r = b.getBoundingClientRect();
-  b.setAttribute('data-kura-target', tok + '-send');
+  b.setAttribute('data-kura-target', tok + '-send'); b[Symbol.for('deliverdesk.clickTarget')] = tok + '-send';
   return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
 }"#,
             json!(binding.token),

@@ -8,6 +8,7 @@
 *.db-wal
 *.db-shm
 *.lock
+!/Cargo.lock
 resume.json
 desktop.yaml
 !tests/fixtures/resume.json

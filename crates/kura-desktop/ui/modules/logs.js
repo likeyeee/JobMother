@@ -3,13 +3,18 @@ import { icon } from "./icons.js";
 
 const LOG_LEVELS = [["info", "Info"], ["ok", "OK"], ["warn", "Warn"], ["error", "Error"]];
 
+export function normalizeLevel(level) {
+  const value = String(level || "info").toLowerCase();
+  return value === "warning" ? "warn" : value;
+}
+
 export function renderLogsPage(store) {
   const accounts = [...store.accounts.values()];
   const q = (store.logSearch || "").trim().toLowerCase();
   const items = (store.logsData?.items || []).filter((l) =>
     (!store.logAccountId || l.account_id === store.logAccountId)
-    && (!store.logLevel || l.level === store.logLevel)
-    && (!q || `${l.message || ""} ${l.kind || ""} ${l.account_alias || ""}`.toLowerCase().includes(q)),
+    && (!store.logLevel || normalizeLevel(l.level) === store.logLevel)
+    && (!q || `${l.message || ""} ${l.kind || ""} ${l.account_alias || ""} ${l.run_id || ""} ${l.job_id || ""}`.toLowerCase().includes(q)),
   );
 
   return `
@@ -33,15 +38,15 @@ export function renderLogsPage(store) {
           </select>
           <div class="search-input">
             ${icon("search", 14)}
-            <input data-log-search value="${esc(store.logSearch)}" placeholder="检索日志内容">
+            <input data-log-search value="${esc(store.logSearch)}" placeholder="搜索内容、任务或职位编号">
           </div>
-          <span class="toolbar-count">${items.length} 条</span>
+          <span class="toolbar-count">${items.length >= 250 ? "最近 " : ""}${items.length} 条</span>
         </div>
         <div class="log-stream" data-log-stream>
           ${items.length ? items.map((l) => {
             const pm = PLATFORM_MAP[l.platform] || PLATFORM_MAP.boss;
             return `
-              <div class="log-row ${esc(l.level || "info")}">
+              <div class="log-row ${esc(normalizeLevel(l.level))}">
                 <time class="num">${formatTime(l.time)}</time>
                 <span class="log-acct" data-mask data-tip-when="overflow"><img src="${pm.icon}" alt="" width="13" height="13">${esc(l.account_alias || l.account_id || "-")}</span>
                 <span class="log-kind">${esc(l.kind || "info")}</span>

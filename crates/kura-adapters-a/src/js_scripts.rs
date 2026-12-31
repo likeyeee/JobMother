@@ -264,7 +264,11 @@ pub const BOSS_CHAT_BINDING_JS: &str = r#"scope => {
     token:options.token,
     check() {
       recordMutations(observer.takeRecords());
-      return valid && location.href===address && scope.isConnected && editor.isConnected &&
+      const rowOkay = !initialRow || (initialRow.isConnected && selectedRows().length === 1 &&
+        selectedRows()[0] === initialRow && rowIdentity(initialRow) === initialRowIdentity);
+      const same = Object.values(snapshots).flat().every(s => s.node.isConnected &&
+        scope.contains(s.node) && shown(s.node) && norm(s.node)===s.text);
+      return valid && rowOkay && same && location.href===address && scope.isConnected && editor.isConnected &&
         control.isConnected && scope.contains(editor) && scope.contains(control) &&
         roots.every(e=>e.isConnected && scope.contains(e)) &&
         (!predecessor || predecessor.recheckReady());
@@ -608,6 +612,7 @@ pub const LIEPIN_CITY_SEARCH_JS: &str = r#"(scope,args)=>{
     const guard=()=>check()&&(typeof previous!=='function'||previous());
     const listener=event=>{if(!guard()){event.preventDefault();event.stopImmediatePropagation();}};
     node[guardKey]=guard;node.setAttribute('data-kura-liepin-city-action',args.token+'-'+part);
+    node[Symbol.for('deliverdesk.clickTarget')]=args.token+'-'+part;
     for(const event of events)node.addEventListener(event,listener,{capture:true});
     state.guards.push({node,guard,previous,listener,events});
   }
@@ -639,7 +644,10 @@ pub const LIEPIN_CITY_SEARCH_JS: &str = r#"(scope,args)=>{
         if(item.previous)item.node[Symbol.for('deliverdesk.actionGuard')]=item.previous;
         else delete item.node[Symbol.for('deliverdesk.actionGuard')];
       }
-      if(item.node.getAttribute('data-kura-liepin-city-action')?.startsWith(args.token+'-'))item.node.removeAttribute('data-kura-liepin-city-action');
+      if(item.node.getAttribute('data-kura-liepin-city-action')?.startsWith(args.token+'-')){
+        item.node.removeAttribute('data-kura-liepin-city-action');
+        delete item.node[Symbol.for('deliverdesk.clickTarget')];
+      }
     }
     states.delete(args.token);if(!states.size)delete body[key];return {ready:true};
   }
@@ -736,6 +744,7 @@ pub const LIEPIN_FILTER_CONTROL_JS: &str = r#"(body, args) => {
   }
   function arm(node,token,check){
     node.setAttribute('data-kura-liepin-filter-action',token);
+    node[Symbol.for('deliverdesk.clickTarget')]=token;
     node[Symbol.for('deliverdesk.actionGuard')]=check;
     const listenerKey=Symbol.for('kura.liepin.filterClickListener');
     if(!node[listenerKey]){
@@ -843,8 +852,11 @@ pub fn liepin_result_batch_js() -> String {
    if(body[key]?.token===args.token)delete body[key];
    if(body[emptyKey]?.call===args.call)delete body[emptyKey];return {released:true};
  }
- const roots=[...body.querySelectorAll('#lp-search-job-box')].filter(shown);
+ const roots=[...document.querySelectorAll('#lp-search-job-box')].filter(shown);
  const sections=roots.length===1?[...roots[0].querySelectorAll('.content-left-section')].filter(shown):[];
+ if(roots.length===1&&!sections.length){
+   sections.push(...[...roots[0].querySelectorAll('.search-jobs-redesign-split #lp-search-job-list.job-list-box')].filter(shown));
+ }
  const diagnostic={rootCount:roots.length,mainCount:sections.length,cardCount:0,visibleCardCount:0,
    matchingCityCount:0,missingCityCount:0,emptyCount:0,responseJobCount:args.receipt?.count||0,
    loading:false,queryMatches:false,batchChanged:false,receiptReady:!!args.receipt};
@@ -871,6 +883,23 @@ pub fn liepin_result_batch_js() -> String {
    delete body[emptyKey];
    if(!cards.length||empty.length)return pending('cards_not_ready');
    rows=READ_CARDS(cards);
+   if(main.id==='lp-search-job-list' && args.receipt){
+     const publicJobs=new Map();
+     for(const job of args.receipt.jobs){
+       const k=job.kind+':'+job.id;
+       publicJobs.set(k,publicJobs.has(k)?null:job);
+     }
+     for(let i=0;i<rows.length;i++){
+       const row=rows[i],item=publicJobs.get(row.kind+':'+row.id);
+       if(!item?.url||!item.title||!item.company||!item.location)continue;
+       const cardText=norm(cards[i].innerText).replace(/\s/g,'');
+       const matches=text=>cardText.includes(norm(text).replace(/\s/g,''));
+       if(!matches(item.title)||!matches(item.company))continue;
+       if(row.url&&new URL(row.url).pathname!==new URL(item.url).pathname)return pending('card_url_changed');
+       Object.assign(row,{url:item.url,title:item.title,company:item.company,company_id:item.company_id||"",location:item.location,salary:item.salary});
+     }
+     if(rows.length&&!rows.some(row=>row.url))return pending('missing_public_card');
+   }
    const city=args.receipts.find(r=>r.label==='城市')?.value;
    if(city&&!['全国','不限'].includes(norm(city))){
      const matches=value=>{const text=norm(value);return text===norm(city)
@@ -922,6 +951,13 @@ pub const LIEPIN_DETAIL_SCRIPT_JS: &str = r#"e => {
  const c=window.$CONFIG||{};
  const text=s=>(e.querySelector(s)?.innerText||'').trim();
  const id=String(c.jobId||''),displayKind=String(c.jobKind||'');
+ const stop=e.querySelector('.stop-apply-header .apply-stop-title');
+ if(stop?.getClientRects().length && /暂停招聘|停止招聘|职位已下线|已下架/.test(stop.innerText||''))
+   return {id,unavailable:true};
+ const companyID=String(c.compId||'');
+ const companyLinks=[...e.querySelectorAll('.recruiter-container a[href*="/company/"]')].filter(n=>n.getClientRects().length);
+ const samePublicCompany=companyLinks.length===1 && /^[1-9]\d{0,19}$/.test(companyID) &&
+   companyLinks[0].origin===location.origin && companyLinks[0].pathname.replace(/\/$/,'')==='/company/'+companyID;
  let kind=displayKind,identityConflict=false;
  const routes=new Set();
  const primary=e.querySelectorAll('.recruiter-container [data-selector="chat-chat"][data-params], .job-apply-container [data-selector="chat-chat"][data-params]');
@@ -942,7 +978,7 @@ pub const LIEPIN_DETAIL_SCRIPT_JS: &str = r#"e => {
    else identityConflict=true;
  }
  if(identityConflict)kind='';
- return {id,kind,identityConflict,
+ return {id,kind,identityConflict,company_id:samePublicCompany?companyID:"",
  title:text('.job-title')||String(c.jobTitle||''),company:String(c.compName||'')||text('.company-name'),
  description:text('.job-description, .job-intro-content, [data-selector="job-intro-content"]'),
  salary:text('.salary'),recruiter:text('.recruiter-name, .recruiter-container .name'),

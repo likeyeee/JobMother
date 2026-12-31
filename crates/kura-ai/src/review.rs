@@ -213,6 +213,12 @@ pub fn build_review_request_payload(config: &Config, job: &Job) -> (Value, Strin
     let mut req = Map::new();
     req.insert("roles".into(), json!(roles));
     req.insert("job".into(), Value::Object(pos));
+    if !config.match_config.resume_any.is_empty() {
+        // This is a user-selected intersection, never the resume body.
+        let overlap = crate::matching::matched_resume_terms(job, &config.match_config);
+        req.insert("resume_focus".into(),json!(overlap));
+        hash_obj.insert("resume_focus".into(),json!(overlap));
+    }
 
     let emp = requested_type(config, &job.search_keyword);
     if !emp.is_empty() {
@@ -632,6 +638,17 @@ pub(crate) async fn classify_job_with_client(
     let mut user_obj = Map::new();
     user_obj.insert("roles".into(), json!(roles));
     user_obj.insert("job".into(), Value::Object(pos.clone()));
+    if let Some(words) = payload.get("resume_focus").and_then(Value::as_array) {
+        if words.is_empty() || words.len() > 50 ||
+            words.iter().any(|w| !valid_text(Some(w),1,100)) {
+            return Err(KuraError::Ai("简历匹配词无效，未进行岗位复核".into()));
+        }
+        user_obj.insert("resume_focus".into(),json!(words));
+        sys_messages.push(json!({
+            "role":"system",
+            "content":"resume_focus 是用户选择且简历与职位均出现的职业词，只作为判断工作方向的辅助资料。结合职责核对这些词是否用于目标岗位本身。如果只在描述其他协作岗位时出现，或主要职责偏离求职方向，请拒绝。不能仅凭词语重合通过。不要推测求职者能力，证据仍须逐字摘自职位描述。"
+        }));
+    }
     if let Some(emp) = &employment {
         user_obj.insert("employment".into(), json!(emp));
     }

@@ -860,6 +860,18 @@ pub fn liepin_parse_request(post_data: &str) -> Option<LiepinParsedRequest> {
 pub struct LiepinJobRef {
     pub id: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub company: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub company_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub location: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub salary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -982,7 +994,23 @@ pub fn liepin_parse_response(
                 }
             }
         }
-        jobs.push(LiepinJobRef { id, kind });
+        // The split-pane list renders no public link. Preserve only the public
+        // card fields and canonical path from the validated search response.
+        let public = |value: Option<&Value>| {
+            value.and_then(Value::as_str).map(|s| clip_str(s.trim(), 500)).unwrap_or_default()
+        };
+        let url = job_obj.get("link").and_then(Value::as_str)
+            .and_then(|s| kura_types::canonical_job_url(s).ok())
+            .filter(|(route, _)| route.starts_with("liepin:route:"))
+            .map(|(_, url)| url).unwrap_or_default();
+        jobs.push(LiepinJobRef {
+            id, kind, url,
+            title: public(job_obj.get("title")),
+            company: public(row.pointer("/comp/compName")),
+            company_id: digits_str(row.pointer("/comp/compId"), 1, 20),
+            location: public(job_obj.get("dq")),
+            salary: public(job_obj.get("salary")),
+        });
     }
 
     if jobs.is_empty() {

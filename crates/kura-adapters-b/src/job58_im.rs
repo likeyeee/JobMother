@@ -675,6 +675,8 @@ const shownAs = x => {
   const named = rows().filter(n => firstLine(n) === x.name), active = actives();
   if (named.length !== 1) return '会话列表中没有唯一的“' + x.name + '”';
   if (active.length !== 1 || active[0] !== named[0]) return '当前打开的不是目标会话';
+  if (x.preview && norm(active[0].querySelector('.im-last-msg')?.innerText) !== norm(x.preview))
+    return '微聊最新消息与会话列表不一致';
   const found = editors();
   if (found.length !== 1) return '没有唯一的输入框';
   if (!headerOk(found[0], x)) return '聊天头部的职位与目标职位不一致';
@@ -746,7 +748,7 @@ pub fn identity_script(target: &Value) -> String {
 
 pub fn arm_editor_script(target: &Value) -> String {
     format!(
-        "(() => {{\n{}\nconst x = {}, reason = shownAs(x);\nif (reason) return {{reason, draft: null}};\nconst e = editors()[0];\ne[Symbol.for('deliverdesk.actionGuard')] = () => e.isConnected && editors().length === 1 && editors()[0] === e && !shownAs(x);\ne[Symbol.for('deliverdesk.inputText')] = () => editorText(e);\nObject.defineProperty(e, Symbol.for('deliverdesk.inputTarget'), {{value: x.token, configurable: true}});\ne.setAttribute('data-kura-job58-editor', x.token);\nreturn {{reason: '', draft: editorText(e)}};\n}})()",
+        "(() => {{\n{}\nconst x = {}, reason = shownAs(x);\nif (reason) return {{reason, draft: null}};\nconst e = editors()[0];\ne[Symbol.for('deliverdesk.actionGuard')] = () => e.isConnected && editors().length === 1 && editors()[0] === e && !shownAs(x);\ne[Symbol.for('deliverdesk.inputText')] = () => editorText(e);\nObject.defineProperty(e, Symbol.for('deliverdesk.inputTarget'), {{value: x.token, configurable: true}});\ne.setAttribute('data-kura-job58-editor', x.token); e.focus();\nreturn {{reason: '', draft: editorText(e)}};\n}})()",
         dom_prelude(),
         serde_json::to_string(target).expect("target JSON")
     )

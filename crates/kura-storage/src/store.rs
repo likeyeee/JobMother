@@ -538,6 +538,29 @@ impl Store {
         .map_err(storage_err)
     }
 
+    /// Account cards must keep job counts separate from inbox scans and
+    /// show receipts that were verified after the send task ended.
+    pub fn job_metrics(&self, platform: &str) -> Result<Value, KuraError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT r.scanned,r.matched,r.mode, \
+             (SELECT COUNT(*) FROM deliveries d WHERE d.run_id=r.run_id \
+                AND d.attempted_day IS NOT NULL AND d.status IN ('sent','resume_sent')) \
+             FROM runs r WHERE r.mode IN ('preview','send') AND r.platform=?1 \
+             ORDER BY r.rowid DESC LIMIT 1",
+            params![platform],
+            |row| {
+                Ok(json!({
+                    "scanned":row.get::<_,i64>(0)?, "matched":row.get::<_,i64>(1)?,
+                    "mode":row.get::<_,String>(2)?, "sent":row.get::<_,i64>(3)?,
+                }))
+            },
+        )
+        .optional()
+        .map_err(storage_err)
+        .map(|row| row.unwrap_or_else(|| json!({"scanned":0,"matched":0,"sent":0,"mode":""})))
+    }
+
     pub fn control(&self, run_id: &str) -> Result<String, KuraError> {
         let conn = self.lock_conn()?;
         let val: Option<String> = conn
@@ -599,6 +622,17 @@ impl Store {
     pub fn blocked(&self, job_id: &str) -> Result<Option<String>, KuraError> {
         let conn = self.lock_conn()?;
         blocked_conn(&conn, job_id)
+    }
+
+    /// Verified outcomes are attributed to the date of the original attempt.
+    /// A read-only verification must not create another reservation.
+    pub fn confirmed_today(&self) -> Result<usize, KuraError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM deliveries WHERE attempted_day=?1 AND status IN ('sent','resume_sent')",
+            params![today_iso()],
+            |row| row.get(0),
+        ).map_err(storage_err)
     }
 
     pub fn attempts_today(&self) -> Result<usize, KuraError> {
@@ -758,6 +792,35 @@ impl Store {
         .map_err(storage_err)
     }
 
+    /// Confirmed 51job applications can also be inspected without replacing
+    /// their original receipt. Use the identity captured at reservation time.
+    pub fn verification_target(&self, job_id: &str) -> Result<(Job, String), KuraError> {
+        if job_id.starts_with("job51:") {
+            let conn = self.lock_conn()?;
+            let original: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT r.job_json,d.message FROM deliveries d JOIN run_job_details r \
+                 ON d.run_id=r.run_id AND d.job_id=r.job_id \
+                 WHERE d.job_id=?1 AND d.attempted_day IS NOT NULL \
+                 AND d.status IN ('sent','resume_sent','partial','unknown') LIMIT 1",
+                    params![job_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(storage_err)?;
+            if let Some((data, message)) = original {
+                let job: Job = serde_json::from_str(&data).map_err(storage_err)?;
+                if job.job_id != job_id || job.platform != Platform::Job51 {
+                    return Err(KuraError::Config(
+                        "前程无忧历史职位标识不一致，未继续核对".into(),
+                    ));
+                }
+                return Ok((job, message));
+            }
+        }
+        self.pending_message(job_id)
+    }
+
     pub fn pending_message(&self, job_id: &str) -> Result<(Job, String), KuraError> {
         let conn = self.lock_conn()?;
         let row: Option<(String, String, String)> = conn
@@ -879,6 +942,32 @@ impl Store {
                 .map_err(storage_err)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
         }
+    }
+
+    /// Filter before limiting so a burst of INFO entries cannot hide older errors.
+    pub fn filtered_events(
+        &self,
+        level: Option<&str>,
+        after: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<EventRow>, KuraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id,time,run_id,level,kind,job_id,message FROM events \
+             WHERE (?1 IS NULL OR lower(level)=lower(?1) OR \
+             (lower(?1) IN ('warning','warn') AND lower(level) IN ('warning','warn'))) \
+             AND (?2 IS NULL OR time>?2) \
+             AND (?3='' OR instr(lower(message),lower(?3))>0 OR instr(lower(kind),lower(?3))>0 \
+             OR instr(lower(run_id),lower(?3))>0 OR instr(lower(job_id),lower(?3))>0) \
+             ORDER BY time DESC, id DESC LIMIT ?4",
+            )
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params![level, after, query, limit as i64], row_to_event)
+            .map_err(storage_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
     }
 
     pub fn recent_events(&self, limit: usize) -> Result<Vec<EventRow>, KuraError> {
@@ -1436,17 +1525,12 @@ impl Store {
     // -------------------------------------------------------------------------
 
     pub fn reply_job(&self, job_id: &str) -> Result<Job, KuraError> {
-        if job_id.starts_with("zhaopin:") {
-            return Err(KuraError::Config(
-                "消息回复支持 BOSS 直聘和猎聘，其他平台请在网页继续聊天".into(),
-            ));
-        }
         let conn = self.lock_conn()?;
         let data: Option<String> = conn
             .query_row(
                 "SELECT j.data FROM jobs j LEFT JOIN deliveries d USING(job_id) \
                  LEFT JOIN reply_members m USING(job_id) WHERE j.job_id=?1 \
-                 AND (d.status IN ('sent','contacted','partial','unknown') OR m.job_id IS NOT NULL)",
+                 AND (d.status IN ('sent','resume_sent','contacted','partial','unknown') OR m.job_id IS NOT NULL)",
                 params![job_id],
                 |r| r.get(0),
             )
@@ -1455,7 +1539,20 @@ impl Store {
         let raw = data.ok_or_else(|| {
             KuraError::Config("请选择已沟通的职位，或先扫描网站中的会话".into())
         })?;
-        let job: Job = serde_json::from_str(&raw).map_err(storage_err)?;
+        let mut job: Job = serde_json::from_str(&raw).map_err(storage_err)?;
+        if job.platform == Platform::Zhaopin {
+            let original:Option<String> = conn.query_row(
+                "SELECT message FROM deliveries WHERE job_id=?1 AND status IN ('sent','resume_sent') \
+                 AND attempted_day IS NOT NULL AND length(trim(message))>0",
+                params![job_id], |r| r.get(0)
+            ).optional().map_err(storage_err)?;
+            let message = original
+                .ok_or_else(|| KuraError::Config("智联只能读取有原招呼记录的已确认投递".into()))?;
+            job.extra.insert(
+                "originalGreetingDigest".into(),
+                json!(hex::encode(Sha256::digest(message.trim().as_bytes()))),
+            );
+        }
         if !job.platform.supports_reply() {
             return Err(KuraError::Config("此平台尚不支持消息回复".into()));
         }
@@ -1463,12 +1560,16 @@ impl Store {
     }
 
     pub fn mark_reply_contact(&self, job: &Job) -> Result<(), KuraError> {
-        if !job.platform.supports_reply() || job.job_id.starts_with("zhaopin:") {
-            return Err(KuraError::Config(
-                "消息联系人支持 BOSS 直聘、猎聘、前程无忧、58同城和鱼泡网职位".into(),
-            ));
+        if !job.platform.supports_reply() {
+            return Err(KuraError::Config("此平台暂不支持消息联系人".into()));
         }
-        for platform in [Platform::Liepin, Platform::Job51, Platform::Job58, Platform::Yupao] {
+        for platform in [
+            Platform::Zhaopin,
+            Platform::Liepin,
+            Platform::Job51,
+            Platform::Job58,
+            Platform::Yupao,
+        ] {
             let prefix = format!("{}:", platform.as_str());
             if (job.platform == platform) != job.job_id.starts_with(&prefix) {
                 return Err(KuraError::Config("消息联系人的平台与职位不一致".into()));
@@ -1476,6 +1577,7 @@ impl Store {
         }
         let conn = self.lock_conn()?;
         let mut merged = job.clone();
+        merged.extra.remove("originalGreetingDigest");
         let known: Option<String> = conn
             .query_row(
                 "SELECT data FROM jobs WHERE job_id=?1",
@@ -1521,15 +1623,20 @@ impl Store {
         let mut stmt = conn
             .prepare(
                 "SELECT j.data,COALESCE(m.last_seen_at,d.updated_at) AS updated_at,\
-                 (SELECT c.saved_at FROM reply_conversations c WHERE c.job_id=j.job_id \
-                  AND c.contact_id=CASE WHEN json_extract(j.data,'$.platform')='liepin' \
-                  THEN COALESCE(json_extract(j.data,'$.reply_contact_id'),'') ELSE '' END\
-                 ) AS conversation_saved_at \
+                 c.saved_at AS conversation_saved_at, \
+                 CASE WHEN d.status IN ('sent','resume_sent') AND d.attempted_day IS NOT NULL THEN 1 ELSE 0 END, \
+                 CASE WHEN json_extract(c.context_json,'$.canReply')=1 THEN a.status END \
                  FROM jobs j LEFT JOIN deliveries d USING(job_id) \
                  LEFT JOIN reply_members m USING(job_id) \
-                 WHERE j.job_id NOT LIKE 'zhaopin:%' \
+                 LEFT JOIN reply_conversations c ON c.job_id=j.job_id \
+                   AND c.contact_id=CASE WHEN json_extract(j.data,'$.platform')='liepin' \
+                   THEN COALESCE(json_extract(j.data,'$.reply_contact_id'),'') ELSE '' END \
+                 LEFT JOIN auto_reply_checks a ON a.job_id=j.job_id AND a.context_hash=COALESCE(\
+                   NULLIF(json_extract(c.context_json,'$.replyKey'),''),json_extract(c.context_json,'$.fingerprint')) \
+                 WHERE (j.job_id NOT LIKE 'zhaopin:%' OR (d.status IN ('sent','resume_sent') \
+                    AND d.attempted_day IS NOT NULL AND length(trim(d.message))>0)) \
                  AND (?1 IS NULL OR COALESCE(json_extract(j.data,'$.platform'),'boss')=?1) \
-                 AND (d.status IN ('sent','contacted','partial','unknown') OR m.job_id IS NOT NULL) \
+                 AND (d.status IN ('sent','resume_sent','contacted','partial','unknown') OR m.job_id IS NOT NULL) \
                  ORDER BY updated_at DESC LIMIT 500",
             )
             .map_err(storage_err)?;
@@ -1538,12 +1645,18 @@ impl Store {
                 let raw: String = r.get(0)?;
                 let updated_at: Option<String> = r.get(1)?;
                 let saved_at: Option<String> = r.get(2)?;
-                Ok((raw, updated_at, saved_at))
+                Ok((
+                    raw,
+                    updated_at,
+                    saved_at,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
             })
             .map_err(storage_err)?;
         let mut out = Vec::new();
         for item in rows {
-            let (raw, updated_at, saved_at) = item.map_err(storage_err)?;
+            let (raw, updated_at, saved_at, confirmed, check_status) = item.map_err(storage_err)?;
             let data: Value = serde_json::from_str(&raw).map_err(storage_err)?;
             out.push(json!({
                 "job_id": data.get("job_id").and_then(Value::as_str).unwrap_or(""),
@@ -1554,6 +1667,9 @@ impl Store {
                 "updated_at": updated_at,
                 "platform": data.get("platform").and_then(Value::as_str).unwrap_or("boss"),
                 "conversation_saved_at": saved_at,
+                "check_status": check_status,
+                "url": data.get("url").and_then(Value::as_str).unwrap_or(""),
+                "confirmed": confirmed,
             }));
         }
         Ok(out)
@@ -1668,6 +1784,46 @@ impl Store {
         get_reply_conn(&conn, reply_id)
     }
 
+    /// Use confirmed replies even if the platform only renders a sliding history.
+    pub fn confirmed_reply_texts(&self, job_id: &str) -> Result<Vec<String>, KuraError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT message FROM replies WHERE job_id=?1 AND status='sent' AND message<>''"
+        ).map_err(storage_err)?;
+        let rows = stmt
+            .query_map(params![job_id], |row| row.get(0))
+            .map_err(storage_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+    }
+
+    /// A fresh explicit check may retry a failed model response only if
+    /// nothing was ever drafted or reserved for this same turn.
+    pub fn reply_record_exists(
+        &self,
+        job_id: &str,
+        fingerprint: &str,
+        key: &str,
+    ) -> Result<bool, KuraError> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM replies WHERE job_id=?1 AND \
+                (context_hash=?2 OR (?3<>'' AND json_extract(context,'$.replyKey')=?3)))",
+                params![job_id, fingerprint, key],
+                |r| r.get(0),
+            )
+            .map_err(storage_err)
+    }
+
+    pub fn draft_reply(&self, job_id: &str, fingerprint: &str) -> Result<Option<Value>, KuraError> {
+        let conn = self.lock_conn()?;
+        let id: Option<String> = conn.query_row(
+            "SELECT id FROM replies WHERE job_id=?1 AND context_hash=?2 AND status='draft'",
+            params![job_id, fingerprint],
+            |row| row.get(0),
+        ).optional().map_err(storage_err)?;
+        id.map(|id| get_reply_conn(&conn, &id)).transpose()
+    }
+
     pub fn reply_history(
         &self,
         limit: usize,
@@ -1772,6 +1928,17 @@ impl Store {
         message: &str,
         limit: Option<usize>,
     ) -> Result<(), KuraError> {
+        self.reserve_reply_with_quota(reply_id, run_id, message, limit, false)
+    }
+
+    pub fn reserve_reply_with_quota(
+        &self,
+        reply_id: &str,
+        run_id: &str,
+        message: &str,
+        limit: Option<usize>,
+        independent: bool,
+    ) -> Result<(), KuraError> {
         self.with_immediate_tx(|conn| {
             let record = get_reply_conn(conn, reply_id)?;
             if record.get("status").and_then(Value::as_str) != Some("draft") {
@@ -1783,7 +1950,7 @@ impl Store {
                 .unwrap_or_default()
                 .to_string();
             check_reply_pending_conn(conn, &job_id)?;
-            if let Some(max_attempts) = limit {
+            if let Some(max_attempts) = limit.filter(|_| !independent) {
                 if attempts_today_conn(conn)? >= max_attempts {
                     return Err(KuraError::Config("今日发送上限（含投递和回复）已达到".into()));
                 }
@@ -1797,10 +1964,14 @@ impl Store {
                 conn,
                 Some(run_id),
                 "INFO",
-                "send_reserved",
-                "预占回复发送名额",
+                if independent { "reply_reserved" } else { "send_reserved" },
+                if independent { "已登记独立计数的会话回复" } else { "预占回复发送名额" },
                 Some(&job_id),
             )?;
+            conn.execute(
+                "UPDATE runs SET attempts=attempts+1 WHERE run_id=?1",
+                params![run_id],
+            ).map_err(storage_err)?;
             Ok(TxOutcome::Commit(()))
         })
     }
@@ -1895,14 +2066,20 @@ impl Store {
     ) -> Result<(), KuraError> {
         if !matches!(
             status,
-            "pending" | "generating" | "sent" | "skipped" | "failed" | "superseded"
+            "pending" | "generating" | "sent" | "skipped" | "failed" | "superseded" | "manual"
         ) {
             return Err(KuraError::Config("无效的监控状态".into()));
         }
         let context_hash = context
             .get("replyKey")
-            .or_else(|| context.get("fingerprint"))
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                context
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
             .ok_or_else(|| KuraError::Config("会话上下文缺少 replyKey / fingerprint".into()))?;
         let ctx_json = serde_json::to_string(context).map_err(storage_err)?;
         let ts = now_iso();
@@ -1911,7 +2088,8 @@ impl Store {
             "INSERT INTO auto_reply_checks(job_id,context_hash,context,status,note,created_at,updated_at) \
              VALUES(?1,?2,?3,?4,?5,?6,?7) \
              ON CONFLICT(job_id,context_hash) DO UPDATE SET context=excluded.context,\
-             status=excluded.status,note=excluded.note,updated_at=excluded.updated_at",
+             status=excluded.status,note=excluded.note,updated_at=excluded.updated_at \
+             WHERE auto_reply_checks.status <> 'sent' OR excluded.status='sent'",
             params![job_id, context_hash, ctx_json, status, note, ts, ts],
         )
         .map_err(storage_err)?;

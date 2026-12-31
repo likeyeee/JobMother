@@ -146,6 +146,7 @@ pub struct DetailState {
 
 #[derive(Debug, Clone, Default)]
 struct ZhaopinState {
+    chat: Option<chat::ChatBinding>,
     card_cache: HashMap<String, (RowVersion, Job)>,
     card_failures: HashMap<String, RowVersion>,
     list_bindings: HashMap<(String, RowVersion), HashSet<String>>,
@@ -158,6 +159,9 @@ struct ZhaopinState {
     capture_seq: u64,
     captured_positions: Vec<Value>,
 }
+
+#[path = "zhaopin_chat.rs"]
+mod chat;
 
 pub struct ZhaopinAdapter {
     driver: Option<Arc<dyn BrowserDriver>>,
@@ -1465,7 +1469,12 @@ impl PlatformAdapter for ZhaopinAdapter {
             st.completed_cards.clear();
             st.previous_processed.clear();
         }
-        page.goto(JOBS_URL).await?;
+        // Use the same public search page and bind the query at navigation time.
+        // Dispatching an input event during an unfinished navigation loses the keyword.
+        let mut target = Url::parse(JOBS_URL).expect("valid search URL");
+        target.query_pairs_mut().append_pair("kw", keyword);
+        let _ = page.reset_capture("zhaopin").await;
+        page.goto(target.as_str()).await?;
         let deadline = Instant::now() + Duration::from_secs(config.browser.timeout_seconds as u64);
         let search_sel = config
             .selectors
@@ -1495,37 +1504,6 @@ impl PlatformAdapter for ZhaopinAdapter {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
-        page.evaluate_with_arg(
-            r#"args => {
-  const inp = document.querySelector(args.sel);
-  if (!inp) return false;
-  inp.focus();
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-  if (setter) setter.call(inp, args.kw); else inp.value = args.kw;
-  inp.dispatchEvent(new Event('input', { bubbles: true }));
-  inp.dispatchEvent(new Event('change', { bubbles: true }));
-  return true;
-}"#,
-            json!({ "sel": search_sel, "kw": keyword }),
-        )
-        .await?;
-
-        self.begin_result_change(page).await?;
-        let btn = page
-            .evaluate(
-                "(() => { const b = [...document.querySelectorAll('.query-sug__button')].filter(e => e.getClientRects().length); if (b.length !== 1) return { count: b.length }; const r = b[0].getBoundingClientRect(); return { count: 1, x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()",
-            )
-            .await?;
-        if btn.get("count").and_then(Value::as_u64).unwrap_or(0) != 1 {
-            return Err(KuraError::LayoutChanged("智联搜索按钮不唯一".to_string()));
-        }
-        page.click(
-            btn.get("x").and_then(Value::as_f64).unwrap_or(0.0),
-            btn.get("y").and_then(Value::as_f64).unwrap_or(0.0),
-            MouseButton::Left,
-        )
-        .await?;
-
         let deadline = Instant::now() + Duration::from_secs(config.browser.timeout_seconds as u64);
         loop {
             self.gate(page, false).await?;
@@ -1550,7 +1528,7 @@ impl PlatformAdapter for ZhaopinAdapter {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         self.state.lock().unwrap().keyword = Some(keyword.to_string());
-        self.wait_results(page, config, true).await?;
+        self.wait_results(page, config, false).await?;
         self.dismiss_search_tip(page).await?;
         self.select_city(page, config, &config.search.city).await?;
 
@@ -1773,6 +1751,7 @@ impl PlatformAdapter for ZhaopinAdapter {
   const btns = [...document.querySelectorAll(expected.sel)].filter(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden');
   if (btns.length !== 1) return null;
   const e = btns[0];
+  e.scrollIntoView({block: 'center', inline: 'nearest'});
   const title = document.querySelector('.summary-planes__title');
   const company = document.querySelector('.company-info__name');
   e[Symbol.for('deliverdesk.actionGuard')] = () =>
@@ -1782,7 +1761,7 @@ impl PlatformAdapter for ZhaopinAdapter {
     title?.innerText.trim() === expected.title &&
     company?.innerText.trim() === expected.company &&
     e.innerText.trim() === '立即投递';
-  e.setAttribute('data-kura-target', expected.token);
+  e.setAttribute('data-kura-target', expected.token); e[Symbol.for('deliverdesk.clickTarget')] = expected.token;
   e.addEventListener('click', event => {
     if (!e[Symbol.for('deliverdesk.actionGuard')]()) { event.preventDefault(); event.stopImmediatePropagation(); }
   }, { capture: true, once: true });
@@ -1906,10 +1885,11 @@ impl PlatformAdapter for ZhaopinAdapter {
         &self,
         page: &dyn PageHandle,
         job: &Job,
+        expected: Option<&str>,
+        config: &Config,
     ) -> Result<SendResult, KuraError> {
-        let cfg = Config::default();
         Ok(self
-            .delivery_receipt_with_expected(page, job, None, cfg.browser.timeout_seconds)
+            .delivery_receipt_with_expected(page, job, expected, config.browser.timeout_seconds)
             .await?
             .unwrap_or_else(|| {
                 SendResult::new(
@@ -1922,25 +1902,21 @@ impl PlatformAdapter for ZhaopinAdapter {
 
     async fn read_conversation(
         &self,
-        _page: &dyn PageHandle,
-        _job: &Job,
-        _config: &Config,
+        page: &dyn PageHandle,
+        job: &Job,
+        config: &Config,
     ) -> Result<ConversationData, KuraError> {
-        Err(KuraError::NeedsAttention(
-            "智联招聘暂不支持消息回复读取，请在网页内处理".to_string(),
-        ))
+        self.read_existing_chat(page, job, config).await
     }
 
     async fn send_custom(
         &self,
-        _page: &dyn PageHandle,
-        _job: &Job,
-        _text: &str,
-        _config: &Config,
+        page: &dyn PageHandle,
+        job: &Job,
+        text: &str,
+        config: &Config,
     ) -> Result<SendResult, KuraError> {
-        Err(KuraError::NeedsAttention(
-            "智联招聘暂不支持自定义消息回复，请在网页内处理".to_string(),
-        ))
+        self.reply_in_chat(page, job, text, config).await
     }
 
     async fn inbox_scan(

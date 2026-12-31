@@ -9,6 +9,7 @@ description = "Core recruitment platform adapters for OpenKura (BOSS, Zhaopin, L
 
 [dependencies]
 kura-types = { workspace = true }
+kura-browser = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }

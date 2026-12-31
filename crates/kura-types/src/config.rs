@@ -424,6 +424,11 @@ pub struct MatchConfig {
     pub target_roles: Vec<String>,
     #[serde(default)]
     pub title_any: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub title_exclude: Vec<String>,
+    /// Optional, user-selected terms that must occur in both the resume and the job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_any: Vec<String>,
     #[serde(default)]
     pub legacy_title_reviewed: bool,
     #[serde(default)]
@@ -465,6 +470,10 @@ pub struct MessageConfig {
     pub template: String,
     #[serde(default = "default_instructions")]
     pub instructions: String,
+    /// AI selects a work topic from the job description without making
+    /// applicant claims or including resume contents in the greeting request.
+    #[serde(default)]
+    pub ai_question_only: bool,
     #[serde(default)]
     pub job51_greeting: bool,
     #[serde(default)]
@@ -479,6 +488,7 @@ impl Default for MessageConfig {
             mode: MessageMode::Custom,
             template: default_template(),
             instructions: default_instructions(),
+            ai_question_only: false,
             job51_greeting: false,
             job58_greeting: false,
             yupao_send_resume: false,
@@ -559,6 +569,11 @@ impl Default for LlmConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoReplyConfig {
+    /// Runtime choices for a confirmed, single-conversation check only.
+    #[serde(skip)]
+    pub independent_quota: bool,
+    #[serde(skip)]
+    pub ask_only: bool,
     #[serde(default)]
     pub liepin_transport: LiepinTransport,
     #[serde(default = "default_interval_seconds")]
@@ -570,6 +585,8 @@ pub struct AutoReplyConfig {
 impl Default for AutoReplyConfig {
     fn default() -> Self {
         Self {
+            independent_quota: false,
+            ask_only: false,
             liepin_transport: LiepinTransport::Hybrid,
             interval_seconds: default_interval_seconds(),
             settle_seconds: default_settle_seconds(),
@@ -746,6 +763,14 @@ impl Config {
         }
         self.match_config.title_any =
             dedup_trimmed(std::mem::take(&mut self.match_config.title_any));
+        for terms in [&mut self.match_config.title_exclude, &mut self.match_config.resume_any] {
+            *terms = dedup_trimmed(std::mem::take(terms));
+            if terms.len() > 50 || terms.iter().any(|term| term.chars().count() > 100) {
+                return Err(KuraError::Config(
+                    "职位名排除词和简历匹配词各最多 50 项，每项不超过 100 字".into(),
+                ));
+            }
+        }
         self.match_config.exclude = dedup_trimmed(std::mem::take(&mut self.match_config.exclude));
         self.match_config.exclude_companies =
             dedup_trimmed(std::mem::take(&mut self.match_config.exclude_companies));
@@ -1213,6 +1238,9 @@ pub fn validate_platform(config: &Config) -> Result<(), KuraError> {
             }
             Ok(())
         }
+        Platform::Zhaopin if config.search.city.trim() == "全国" => Err(KuraError::Config(
+            "智联招聘需要具体城市，请在全局策略或账号设置中选择城市".into(),
+        )),
         Platform::Boss | Platform::Zhaopin | Platform::Liepin => Ok(()),
     }
 }

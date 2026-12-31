@@ -211,6 +211,7 @@ export function summarizeAdvancedRules(cfg) {
   if (m.unknown_salary === "skip") { extraCount++; parts.push("薪资未知跳过"); }
 
   const exclCo = cleanList(m.exclude_companies);
+  extraCount += Number(cleanList(m.title_exclude).length > 0) + Number(cleanList(m.resume_any).length > 0);
   extraCount += Number(exclCo.length > 0) + Number(cleanList(m.title_any).length > 0) + Number(cleanList(m.description_all).length > 0);
   if (cfg?.platform === "boss" && m.business?.enabled) {
     extraCount++;

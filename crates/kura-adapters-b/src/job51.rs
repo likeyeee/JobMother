@@ -852,11 +852,11 @@ pub fn filter_inbox_conversations(
 
 /// Area resolver helper re-exports for browser execution.
 pub fn area_fetch_script() -> String {
-    start_area_fetch_script()
+    format!("({})(document.body)", start_area_fetch_script())
 }
 
 pub fn area_read_script(city: &str) -> String {
-    read_areas_script(city)
+    format!("({})(document.body)", read_areas_script(city))
 }
 
 pub fn resolve_area_entries(entries: &[AreaEntry], city: &str) -> Result<(String, String), String> {
@@ -1201,6 +1201,28 @@ impl Job51Adapter {
                 st.seq = seq;
             }
             match ev.kind.as_str() {
+                "search" if ev.payload.get("unchanged") == Some(&Value::Bool(true)) => {}
+                "search" if ev.payload.get("items").is_some() => {
+                    // The native capture hub already normalizes the site response.
+                    let snapshot: SearchSnapshot = serde_json::from_value(ev.payload)
+                        .map_err(|_| KuraError::LayoutChanged("前程无忧列表快照格式不正确".into()))?;
+                    if snapshot.seq == seq && snapshot.items.len() <= MAX_ITEMS {
+                        st.latest_snapshot = Some(snapshot);
+                    }
+                }
+                "apply_results" => {
+                    if let Some(applies) = ev.payload.get("applies").and_then(Value::as_array) {
+                        for item in applies {
+                            let apply: ApplyEvent = serde_json::from_value(item.clone())
+                                .map_err(|_| KuraError::LayoutChanged("前程无忧投递回执格式不正确".into()))?;
+                            if apply.seq > after as usize && !st.applies.iter().any(|a| a.seq == apply.seq) {
+                                st.applies.push(apply);
+                            }
+                        }
+                        let excess = st.applies.len().saturating_sub(20);
+                        st.applies.drain(..excess);
+                    }
+                }
                 "search" => {
                     let url = ev
                         .payload
@@ -1765,6 +1787,25 @@ impl PlatformAdapter for Job51Adapter {
             st.seq = 0;
         }
         page.goto(&build_search_url(keyword, &code)).await?;
+        // Wait for the new search response before interacting with the filter controls.
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds as u64);
+        loop {
+            self.gate(page, false).await?;
+            let (rows, snapshot) = self.read_cards(page, false).await?;
+            if snapshot.as_ref().is_some_and(|s| s.total == Some(0)
+                || rows.iter().any(|row| row.item.is_some())) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let detail = rows.first().map(|r| r.identity_error.as_str()).unwrap_or("未见职位卡片");
+                return Err(KuraError::LayoutChanged(format!(
+                    "前程无忧搜索页未就绪，卡片 {} 张，接口职位 {}，{detail}",
+                    rows.len(), snapshot.as_ref().map_or(0, |s| s.items.len())
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
         self.clear_filters(page).await?;
         for (label, value) in &config.search.filters {
             if !JOB51_UNSET.contains(&value.trim()) {
@@ -1774,14 +1815,99 @@ impl PlatformAdapter for Job51Adapter {
         Ok(())
     }
 
+    async fn next_results(
+        &self,
+        page: &dyn PageHandle,
+        config: &Config,
+    ) -> Result<bool, KuraError> {
+        self.gate(page, false).await?;
+        if !is_search_page(&page.url().await?) {
+            return Ok(false);
+        }
+        let pager = page.evaluate(PAGER_STATE_SCRIPT).await?;
+        if pager["count"] != 1 || pager["next"] != true {
+            return Ok(false);
+        }
+        let (rows, before) = self.read_cards(page, true).await?;
+        let Some(before) = before else {
+            return Ok(false);
+        };
+        let Some(index) = pager["active"].as_str().and_then(|s| s.parse::<u32>().ok()) else {
+            return Ok(false);
+        };
+        let expected = index.to_string();
+        if index == 0
+            || index >= 10000
+            || before.params.get("pageNum") != Some(&expected)
+            || !rows.iter().any(|r| r.item.is_some())
+        {
+            return Ok(false);
+        }
+        let advanced = page.evaluate_with_arg(r#"current => {
+          const visible = n => n && n.getClientRects().length && getComputedStyle(n).visibility !== 'hidden';
+          const roots = [...document.querySelectorAll('.el-pagination')].filter(visible);
+          if (roots.length !== 1) return false;
+          const active = [...roots[0].querySelectorAll('.el-pager li.active')].filter(visible);
+          const next = [...roots[0].querySelectorAll('button.btn-next')].filter(visible);
+          if (active.length !== 1 || active[0].textContent.trim() !== current || next.length !== 1) return false;
+          const btn = next[0];
+          if (btn.disabled || btn.matches('.disabled,[aria-disabled=true]') || btn.closest('form,a[href]')) return false;
+          if ([...document.querySelectorAll('[role=dialog],.el-dialog__wrapper')].some(visible)) return false;
+          btn.click();
+          return true;
+        }"#,json!(expected)).await?;
+        if advanced != true {
+            return Ok(false);
+        }
+        let target = (index + 1).to_string();
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds.min(12) as u64);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            self.gate(page, false).await?;
+            let pager = page.evaluate(PAGER_STATE_SCRIPT).await?;
+            if pager["active"].as_str() != Some(target.as_str()) {
+                continue;
+            }
+            let (rows, snapshot) = self.read_cards(page, true).await?;
+            if let Some(snapshot) = snapshot {
+                if snapshot.seq > before.seq
+                    && snapshot.params.get("pageNum") == Some(&target)
+                    && rows.iter().any(|r| r.item.is_some())
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Err(KuraError::LayoutChanged(
+            "前程无忧翻页后未核对到相同搜索条件与新页码，已停止采集".into(),
+        ))
+    }
+
     async fn iter_jobs(
         &self,
         page: &dyn PageHandle,
-        _config: &Config,
+        config: &Config,
         keyword: &str,
     ) -> Result<Vec<Job>, KuraError> {
-        self.gate(page, false).await?;
-        let (rows, _) = self.read_cards(page, true).await?;
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.browser.timeout_seconds as u64);
+        let rows = loop {
+            self.gate(page, false).await?;
+            let (rows, snapshot) = self.read_cards(page, true).await?;
+            if snapshot.as_ref().is_some_and(|s| s.total == Some(0)) {
+                return Ok(Vec::new());
+            }
+            if snapshot.is_some() && rows.iter().any(|r| r.item.is_some()) {
+                break rows;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(KuraError::LayoutChanged(
+                    "前程无忧筛选条件与当前列表未能匹配，请检查搜索页".into(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        };
         let mut jobs = Vec::new();
         for row in rows {
             if !row.identity_error.is_empty() {
@@ -1878,7 +2004,7 @@ impl PlatformAdapter for Job51Adapter {
         &self,
         page: &dyn PageHandle,
         job: &Job,
-        message: Option<&str>,
+        _message: Option<&str>,
         config: &Config,
     ) -> Result<SendResult, KuraError> {
         if config.message.mode != MessageMode::Platform {
@@ -1930,6 +2056,7 @@ impl PlatformAdapter for Job51Adapter {
             .await?;
 
         let mut popup = false;
+        let mut applied_on_card = false;
         let mut resume_clicked = false;
         let mut attachment_closed = false;
         let mut outcome: Option<(&'static str, String)> = None;
@@ -1987,8 +2114,9 @@ impl PlatformAdapter for Job51Adapter {
                 if cur_rows
                     .iter()
                     .find(|r| r.job_id == job_num)
-                    .is_some_and(|r| r.apply == APPLIED)
+                    .is_some_and(|r| r.item.is_some() && r.apply == APPLIED)
                 {
+                    applied_on_card = true;
                     break;
                 }
             }
@@ -2000,7 +2128,7 @@ impl PlatformAdapter for Job51Adapter {
         } else {
             ""
         };
-        let mut delivery = match outcome {
+        let delivery = match outcome {
             Some(("sent", extra)) => SendResult::new(
                 SendStatus::Sent,
                 format!("前程无忧接口确认已投递在线简历（成功清单含该职位）{attach_note}{extra}"),
@@ -2011,7 +2139,7 @@ impl PlatformAdapter for Job51Adapter {
                 format!("前程无忧接口返回投递未成功（{detail}）{UNCONFIRMED}"),
                 None,
             ),
-            _ if popup => SendResult::new(
+            _ if popup && applied_on_card => SendResult::new(
                 SendStatus::Sent,
                 format!("前程无忧卡片变为“已申请”并弹出“投递成功”；未取得接口回执{attach_note}"),
                 None,
@@ -2030,17 +2158,19 @@ impl PlatformAdapter for Job51Adapter {
         let _ = self.close_dialog(page, "success").await;
         let _ = self.close_dialog(page, "attachment").await;
 
-        // Optional post-delivery IM greeting (cleanly disabled if secrets are absent).
-        if delivery.status == SendStatus::Sent && config.message.job51_greeting {
-            let greet_res = self.try_im_greeting(job, message, config).await;
-            if greet_res.status == SendStatus::Sent {
-                delivery.note = format!("{}；{}", delivery.note, greet_res.note);
-                delivery.message = greet_res.message;
-            } else {
-                delivery.note = format!("{}；{}", delivery.note, greet_res.note);
-            }
-        }
         Ok(delivery)
+    }
+
+    async fn post_delivery(
+        &self,
+        _page: &dyn PageHandle,
+        job: &Job,
+        config: &Config,
+    ) -> Result<SendResult, KuraError> {
+        if !config.message.job51_greeting {
+            return Err(KuraError::ContactNotStarted("未启用前程无忧招呼".into()));
+        }
+        Ok(self.try_im_greeting(job, None, config).await)
     }
 
     async fn verify_approved_job(
@@ -2067,25 +2197,66 @@ impl PlatformAdapter for Job51Adapter {
         &self,
         page: &dyn PageHandle,
         job: &Job,
+        _expected: Option<&str>,
+        config: &Config,
     ) -> Result<SendResult, KuraError> {
-        let (rows, _) = self.read_cards(page, false).await?;
-        let job_num = job.job_id.trim_start_matches("job51:");
-        if let Some(row) = rows.iter().find(|r| r.job_id == job_num) {
-            if row
-                .item
-                .as_ref()
-                .is_some_and(|i| i.is_apply || row.apply == APPLIED)
-            {
-                return Ok(SendResult::new(
-                    SendStatus::Sent,
-                    "只读核验：前程无忧列表显示该职位已申请；未重新投递",
-                    None,
-                ));
+        // A new verification task starts on the login/search page, not on the
+        // exact page that contained this application. Re-locate the original ID.
+        let keyword = if job.search_keyword.trim().is_empty() {
+            job.title.trim()
+        } else {
+            job.search_keyword.trim()
+        };
+        if job.platform != Platform::Job51 || keyword.is_empty() {
+            return Err(KuraError::Config("缺少原职位的前程无忧搜索信息".into()));
+        }
+        let mut cfg = config.clone();
+        cfg.message.mode = MessageMode::Platform;
+        let mut searches = vec![keyword];
+        let title = job.title.trim();
+        if title != keyword
+            && !title.is_empty()
+            && title.chars().count() <= 60
+            && !title.chars().any(char::is_control)
+        {
+            searches.push(title);
+        }
+        for keyword in searches {
+            self.search(page, &cfg, keyword).await?;
+            let turns = cfg.search.max_scrolls.unwrap_or(0);
+            for i in 0..=turns {
+                let jobs = self.iter_jobs(page, &cfg, keyword).await?;
+                let mut matched = jobs.iter().filter(|j| j.job_id == job.job_id);
+                if let Some(found) = matched.next() {
+                    if matched.next().is_some()
+                        || norm(&found.title) != norm(&job.title)
+                        || norm(&found.company) != norm(&job.company)
+                    {
+                        return Err(KuraError::NeedsAttention(
+                            "前程无忧原职位的标题或公司无法唯一核对，未重新投递".into(),
+                        ));
+                    }
+                    if found.contacted {
+                        return Ok(SendResult::new(
+                            SendStatus::Sent,
+                            "只读核验：前程无忧同一编号、标题和公司显示已申请，未重新投递",
+                            None,
+                        ));
+                    }
+                    return Ok(SendResult::new(
+                        SendStatus::Unknown,
+                        "已找到前程无忧原职位，当前卡片未显示已申请，未重新投递",
+                        None,
+                    ));
+                }
+                if jobs.is_empty() || i >= turns || !self.next_results(page, &cfg).await? {
+                    break;
+                }
             }
         }
         Ok(SendResult::new(
             SendStatus::Unknown,
-            "当前前程无忧搜索结果中未确认已申请状态；未重新投递",
+            "当前前程无忧搜索结果未找到原职位编号，未重新投递",
             None,
         ))
     }

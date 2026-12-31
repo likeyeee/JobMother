@@ -81,16 +81,17 @@ export function createStore() {
     historyPlatform: "",
     historyStatus: "",
     historySearch: "",
+    historyOffset: 0,
     deliveriesData: { items: [], total: 0, nextOffset: null },
     greetingsData: { items: [], total: 0, nextOffset: null },
     historyDetail: null,
 
     replyAccountId: "",
     replySearch: "",
-    replySelectedJobId: "",
+    replySelectedKey: "",
+    replySessions: new Map(),
     repliesData: { items: [], contacts: [], events: [], total: 0, nextOffset: null },
-    replyConversation: null,
-    replyDraftText: null,
+
 
     logAccountId: "",
     logLevel: "",
@@ -98,9 +99,15 @@ export function createStore() {
     logsData: { items: [], total: 0 },
 
     addAccountOpen: false,
+    addAccountAlias: "",
+    addAccountNote: "",
+    creatingAccount: false,
     addAccountPlatform: "boss",
     removeAccountId: null,
     sendConfirm: null,
+    scheduleConfirm: null,
+    accountAnalyses: new Map(),
+    autoReplyConfirm: null,
     paletteOpen: false,
     paletteQuery: "",
     pickerActive: false,
@@ -121,7 +128,7 @@ export function createStore() {
   };
 }
 
-export const VALID_LOGIN_STATES = new Set(["authenticated", "signed-out", "verification", "unknown"]);
+export const VALID_LOGIN_STATES = new Set(["authenticated", "signed-out", "verification", "restricted", "unknown"]);
 
 export function normalizeLoginState(raw, legacyLoggedIn = undefined) {
   if (typeof raw === "string") {
@@ -142,12 +149,12 @@ export function countActiveAccounts(store) {
 export function normalizeCardStatus(raw, loginState, active, paused) {
   if (paused || raw === "paused") return "paused";
   if (raw === "resting" || raw === "cooldown") return "cooldown";
-  if (raw === "needs_attention" || raw === "failed" || raw === "interrupted" || loginState === "verification") {
-    return "needs_attention";
-  }
+  if (raw === "waiting") return "waiting";
+  if (loginState === "verification" || loginState === "restricted") return "needs_attention";
   if (active || raw === "running" || raw === "starting") return "running";
-  if (raw === "completed") return "completed";
   if (loginState === "signed-out") return "login_required";
+  if (["needs_attention", "failed", "interrupted"].includes(raw)) return "needs_attention";
+  if (raw === "completed") return "completed";
   return "idle";
 }
 
@@ -156,7 +163,7 @@ export function applyLoginStateToCard(card, nextLoginState) {
   const normalized = normalizeLoginState(nextLoginState);
   const changed = card.loginState !== normalized;
   card.loginState = normalized;
-  card.status = normalizeCardStatus(card.rawStatus || "idle", card.loginState, card.active, card.paused);
+  card.status = card.configIssue ? "needs_attention" : normalizeCardStatus(card.rawStatus || "idle", card.loginState, card.active, card.paused);
   return changed;
 }
 
@@ -168,7 +175,7 @@ export function applyLoginStateToCard(card, nextLoginState) {
  * - Idle accounts with no open tab navigate to `login` (when signed-out) or `jobs`.
  */
 export function resolveOpenPreviewPlan(card) {
-  const isBusy = !!(card?.active || card?.paused || card?.status === "running" || card?.status === "paused" || card?.status === "cooldown");
+  const isBusy = !!(card?.active || card?.paused || card?.scheduled || card?.status === "running" || card?.status === "paused" || card?.status === "cooldown");
   if (isBusy) {
     return { mode: "attach", action: null, navLocked: true };
   }
@@ -185,20 +192,24 @@ export function resolveOpenPreviewPlan(card) {
 
 export function normalizeCard(raw) {
   const r = raw || {};
-  const m = r.metrics || r.run || {};
+  const m = r.mode === "send" || r.mode === "preview" ? (r.progress || r.run || r.metrics || {}) : (r.metrics || r.progress || r.run || {});
   const p = r.progress || r.run || {};
   const target = Number(p.target ?? r.target ?? r.max_sends ?? m.target ?? 0) || 0;
   const attempts = Number(p.attempts ?? p.current ?? r.attempts ?? m.attempts ?? 0) || 0;
   const sent = Number(m.sent ?? r.sent ?? 0) || 0;
   const scanned = Number(m.scanned ?? r.scanned ?? 0) || 0;
   const matched = Number(m.matched ?? r.matched ?? 0) || 0;
-  const rawStatus = r.status || r.run?.status || (r.active ? "running" : "idle");
-  const active = !!(r.active || ["running", "starting"].includes(rawStatus));
-  const paused = !!(r.paused || rawStatus === "paused");
+  const scheduleState = r.scheduled ? r.scheduleStatus || "waiting" : "";
+  const rawStatus = scheduleState || (r.scheduleStatus === "needs_attention" && !r.active ? "needs_attention" : r.status || r.run?.status || (r.active ? "running" : "idle"));
+  const active = !!(r.active || ["running", "starting"].includes(rawStatus) || (!r.scheduled && rawStatus === "paused"));
+  const paused = !!(r.paused || r.schedulePaused || rawStatus === "paused");
   const loginState = normalizeLoginState(r.loginState ?? r.login_state ?? r.browser?.loginState, r.loggedIn);
-  const status = normalizeCardStatus(rawStatus, loginState, active, paused);
-  const pct = target > 0
-    ? Math.min(100, Math.round(Math.max(sent / target, attempts > 0 && sent === 0 ? (attempts / target) * 0.25 : 0) * 100))
+  const status = r.configIssue ? "needs_attention" : normalizeCardStatus(rawStatus, loginState, active, paused);
+  const mode = r.mode || r.run?.mode || "send";
+  const auxiliary = ["login", "verify", "diagnose"].includes(mode) || mode.startsWith("reply_");
+  const dailyPct = r.dailyLimit > 0 ? Math.min(100, Math.round(100 * Number(r.attemptsToday || 0) / r.dailyLimit)) : 0;
+  const pct = auxiliary ? dailyPct : mode === "preview" ? (status === "completed" ? 100 : 0) : target > 0
+    ? Math.min(100, Math.round(Math.max(sent, attempts) / target * 100))
     : (status === "completed" ? 100 : 0);
 
   return {
@@ -211,7 +222,7 @@ export function normalizeCard(raw) {
     active,
     paused,
     loginState,
-    mode: r.mode || r.run?.mode || "send",
+    mode,
     startedAt: r.startedAt || r.started_at || r.run?.started_at || null,
     target,
     attempts,
@@ -221,7 +232,26 @@ export function normalizeCard(raw) {
     pct,
     jobDelay: r.jobDelay || r.job_delay || [10, 20],
     lastJobTitle: r.lastJobTitle || r.last_job_title || r.recentJob?.title || "",
-    lastNote: r.noteText || r.lastNote || r.last_note || r.run?.note || "",
+    configIssue: r.configIssue || "",
+    scheduled: !!r.scheduled,
+    scheduleStatus: r.scheduleStatus || "off",
+    schedulePaused: !!r.schedulePaused,
+    scheduleNote: r.scheduleNote || "",
+    scheduleNextAt: r.scheduleNextAt || null,
+    autoReplyEnabled: !!r.autoReplyEnabled,
+    runId: r.runId || r.run?.run_id || "",
+    deliveryMode: r.deliveryMode,
+    aiQuestionOnly: !!r.aiQuestionOnly,
+    postGreeting: !!r.postGreeting,
+    attachResume: !!r.attachResume,
+    maxSends: Number(r.maxSends ?? r.max_sends ?? target),
+    dailyLimit: r.dailyLimit ?? null,
+    attemptsToday: Number(r.attemptsToday || 0),
+    confirmedToday: Number(r.confirmedToday || 0),
+    city: r.city || "",
+    keywords: r.keywords || [],
+    resumeMatch: !!r.resumeMatch,
+    lastNote: r.runNote || r.noteText || r.lastNote || r.last_note || r.run?.note || "",
     overrideKeys: r.overrideKeys || r.override_keys || [],
     browser: r.browser || { activeId: "", tabs: [] },
   };
@@ -244,6 +274,7 @@ const STATIC_ETA = {
   login_required: "待扫码登录",
   needs_attention: "需人工处理",
   cooldown: "批次冷却中",
+  waiting: "等待下一时段",
 };
 
 export function formatEta(card) {
@@ -293,7 +324,7 @@ export function normalizeConfig(raw) {
   cfg.search.keywords ||= [];
   cfg.search.filters ||= {};
   cfg.match = {
-    mode: "precise", target_roles: [], title_any: [], exclude: [], exclude_companies: [], description_all: [],
+    mode: "precise", target_roles: [], title_any: [], title_exclude: [], resume_any: [], exclude: [], exclude_companies: [], description_all: [],
     salary_min: null, salary_max: null, unknown_salary: "allow",
     ...cfg.match,
     business: { enabled: false, include_any: [], exclude: [], ...cfg.match?.business },
@@ -303,6 +334,7 @@ export function normalizeConfig(raw) {
     template: "您好，我对贵司 {company} 的 {title}（{city}）很感兴趣，方便沟通吗？",
     instructions: "",
     ...cfg.message,
+    ai_question_only: !!cfg.message?.ai_question_only,
     job51_greeting: !!cfg.message?.job51_greeting,
     job58_greeting: !!cfg.message?.job58_greeting,
     yupao_send_resume: !!cfg.message?.yupao_send_resume,
